@@ -1,0 +1,4 @@
+{
+  "crit": { "sounds": [ { "name": "scythe:fire", "attenuation_distance": 32 } ] },
+  "chain": { "sounds": [ { "name": "scythe:lockon", "attenuation_distance": 32 } ] }
+}
