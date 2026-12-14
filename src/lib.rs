@@ -1,9 +1,8 @@
-//! Scythe: crit burst and sounds. Sunrise native mod, SDK 814d486.
-//! Draft, not compiled. Hook used: `critical_hit`.
+//! Scythe: crit burst, crit cut, and P-key chain pull. Sunrise native mod, SDK 814d486.
+//! Draft, not compiled, not run in game.
 use mod_api::prelude::*;
 use mod_api::{CriticalHitEvent, HostSide, Hooks};
 
-/// The item the crit effect checks for in the attacker's main hand.
 /// Placeholder: replace with the scythe's real item id.
 const SCYTHE_ITEM: &str = "minecraft:netherite_hoe";
 
@@ -12,6 +11,7 @@ struct Mod;
 
 #[mod_api::sunrise_mod]
 impl Hooks for Mod {
+    /// Crit burst and sound while the scythe is in the attacker's main hand.
     fn critical_hit(&self, host: HostSide<'_>, event: &mut CriticalHitEvent<'_>) {
         if !event.critical {
             return;
@@ -34,3 +34,7 @@ impl Hooks for Mod {
         ));
     }
 }
+
+// TODO (not written yet): crit cut (kill the target on a crit) and the P-key chain pull.
+// The Sunrise hooks to use are `attack_entity` / `hurt_enemy` for the crit cut and
+// `input_key` / `key_mapping_pre` for P. Their signatures were not read in this draft.
