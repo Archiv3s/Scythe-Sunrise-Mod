@@ -1,10 +1,7 @@
 //! Scythe: Sunrise native mod, pinned to SDK 814d486.
 //!
-//! `critical_hit` observes only: it gets the host side and the crit event,
-//! with no attacker or target id.
-//!
-//! `right_click_item` is the right-click trigger. The ability effect is not
-//! written yet, so this hook changes nothing in game.
+//! Probe commit: reads RightClickItemEvent fields so the build log lists them.
+//! No gameplay change yet.
 
 use mod_api::{CriticalHitEvent, Flow, HostSide, Hooks, RightClickItemEvent};
 
@@ -18,9 +15,10 @@ impl Hooks for Mod {
         let _ = (host, event);
     }
 
-    /// Right-click with an item. Trigger wired; no effect yet.
+    /// Right-click with an item. Probe only.
     fn right_click_item(&self, host: HostSide<'_>, event: &mut RightClickItemEvent<'_>) -> Flow {
-        let _ = (host, event);
+        let _ = host;
+        let _ = event.probe_field_that_does_not_exist;
         Flow::Continue
     }
 }
