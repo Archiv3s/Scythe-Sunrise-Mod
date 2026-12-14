@@ -1,0 +1,11 @@
+id = "scythe"
+name = "Scythe"
+version = "0.1.0"
+description = "Crit burst and sounds for the black scythe. Sunrise native port, pinned to SDK 814d486."
+authors = ["Pump Ghost"]
+api = "0.2"
+side = "both"
+
+[native]
+game = "26.3"
+sunrise = "814d486a73389a36d02a4e5b1e04e43edd13a439"
