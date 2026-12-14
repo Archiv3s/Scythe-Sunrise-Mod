@@ -4,14 +4,17 @@ Draft port of the scythe to Sunrise native format. **Not compiled, not run in ga
 
 ## Custom item: Withering Scythe
 - `data/scythe/sunrise/item/withering_scythe.json`: item `scythe:withering_scythe`, template `minecraft:netherite_sword` (the source class extends `ScytheSwordItem`, balance uses the Netherite material), max stack 1, rarity epic.
-- `assets/scythe/textures/item/withering_scythe.png`: 32x32 texture copied from Archiv3s's ScytheMod (`source-shared/.../textures/item/withering_scythe.png`). Its license is All Rights Reserved; get permission before publishing.
+- `assets/scythe/textures/item/withering_scythe.png`: 32x32 texture copied from Archiv3s's ScytheMod. Its license is All Rights Reserved; get permission before publishing.
 - `assets/scythe/models/item/withering_scythe.json` and `assets/scythe/items/withering_scythe.json`: item model.
 - `assets/scythe/lang/en_us.json`: English name.
 - Layout checked against Sunrise SDK 814d486 `docs/modding/src/how-to/content-mods.md` (items in `data/<id>/sunrise/item/`, models and textures under `assets/<id>/`).
 
+## Sounds
+- ScytheMod has no sound files. Its withering code plays only the vanilla `SoundEvents.WITHER_SKELETON_AMBIENT`.
+- The Orbital Laser sounds were removed from the plan. They are not withering sounds.
+
 ## Not done
 - **Abilities.** The Withering Scythe's minion and other abilities are Java code in ScytheMod and are not ported.
-- **Sounds.** ScytheMod ships no sound files. The Orbital Laser `fire.ogg` and `lockon.ogg` are not committed; they are not withering sounds.
 - **Crit burst and crit cut.** The `critical_hit` hook gets no host handle and no attacker or target id, so these need another hook (`hurt_enemy` or `attack_entity`).
 - **P-key chain pull.** The SDK's key hooks are client-side. No custom key binding or client-to-server message is written.
 - **Build.** Not compiled. `Cargo.toml` expects the Sunrise SDK at `.sunrise/sdk/api/`. Needs Rust 1.95 or newer.
