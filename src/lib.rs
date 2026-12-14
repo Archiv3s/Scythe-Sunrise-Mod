@@ -1,12 +1,13 @@
 //! Scythe: Sunrise native mod, pinned to SDK 814d486.
 //!
-//! `critical_hit` gets the host side and the crit event, with no attacker or
-//! target id, so it only observes for now.
+//! `critical_hit` observes only: it gets the host side and the crit event,
+//! with no attacker or target id.
 //!
-//! `use_item` is the right-click trigger. The ability effect is not written yet,
-//! so this hook changes nothing in game.
+//! `right_click_item` is the right-click trigger. It gets the click (player,
+//! stack, hand) but no host, so it cannot damage mobs or spawn particles.
+//! The ability effect is not written yet, so this hook changes nothing in game.
 
-use mod_api::{CriticalHitEvent, Hand, HostSide, Hooks, InteractionResult, ItemStack};
+use mod_api::{CriticalHitEvent, HostSide, Hooks, InteractionResult, ItemClick};
 
 #[derive(Default)]
 struct Mod;
@@ -19,14 +20,12 @@ impl Hooks for Mod {
     }
 
     /// Right-click with an item. Trigger wired; no effect yet.
-    fn use_item(
+    fn right_click_item(
         &self,
-        stack: &ItemStack,
-        hand: Hand,
-        player: u128,
-        player_entity_id: i32,
-        result: &mut Option<InteractionResult>,
+        click: &ItemClick<'_>,
+        cancellation_result: &mut InteractionResult,
+        canceled: &mut bool,
     ) {
-        let _ = (stack, hand, player, player_entity_id, result);
+        let _ = (click, cancellation_result, canceled);
     }
 }
