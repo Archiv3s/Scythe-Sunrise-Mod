@@ -1,0 +1,59 @@
+name: Build SMOD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.95
+        run: |
+          rustup toolchain install 1.95 --profile minimal
+          rustup default 1.95
+          rustc --version
+
+      - name: Install the Sunrise mod tool (SDK 814d486, checked by signature)
+        run: |
+          set -eu
+          RELEASE=sdk-814d486a73389a36d02a4e5b1e04e43edd13a439
+          BASE=https://github.com/sunrise-org/sunrise/releases/download
+          KEY=r53xb3cuafGxZSicLz06KC+xXp9NJdPH8snNmXo5pAc=
+          TOOL=tool-x86_64-unknown-linux-gnu.tar.xz
+          cd "$(mktemp -d)"
+          curl -fsSLO "$BASE/$RELEASE/$TOOL"
+          curl -fsSLO "$BASE/$RELEASE/SHA256SUMS"
+          curl -fsSLO "$BASE/$RELEASE/SHA256SUMS.sig"
+          printf 'horizon release %s\n' "$RELEASE" | cat - SHA256SUMS > message
+          { printf '\060\052\060\005\006\003\053\145\160\003\041\000'; printf '%s' "$KEY" | openssl base64 -d -A; } > key.der
+          signed=
+          while read -r line || [ -n "$line" ]; do
+            printf '%s' "$line" | openssl base64 -d -A > signature
+            openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey key.der -in message -sigfile signature > /dev/null 2>&1 && signed=1
+          done < SHA256SUMS.sig
+          [ -n "$signed" ] || { echo "SHA256SUMS is not signed by Sunrise" >&2; exit 1; }
+          grep " $TOOL\$" SHA256SUMS | sha256sum -c - || { echo "$TOOL does not match SHA256SUMS" >&2; exit 1; }
+          tar -xJf "$TOOL"
+          install -Dm755 cargo-sunrise-mod "$HOME/.local/bin/cargo-sunrise-mod"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Check the mod
+        run: cargo sunrise-mod check
+
+      - name: Build the .smod
+        run: cargo sunrise-mod build
+
+      - name: Upload the .smod
+        uses: actions/upload-artifact@v4
+        with:
+          name: scythe-smod
+          path: target/sunrise-mod/*.smod
+          if-no-files-found: error
