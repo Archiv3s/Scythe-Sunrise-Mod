@@ -10,10 +10,10 @@
 //! quads submitted from `submit_custom_geometry`), not vanilla particles, so
 //! a launcher's low-performance particle setting does not cull them:
 //!
-//! * a purple magic seal (jagged cracked outer band with outward wisps, rune
-//!   ring, glowing rings, white branching glyphs, white orb) materializes
-//!   upright above the player's head while the cast bursts into red petal
-//!   quads and a white splash,
+//! * a purple magic seal (jagged cracked outer band with outward wisps and a
+//!   smoky haze, rune ring, glowing rings, white branching glyphs, white orb
+//!   with a lavender bloom) materializes upright above the player's head
+//!   while the cast bursts into red petal quads and a white splash,
 //! * the seal then appears flat on the ground at a random spot behind the
 //!   player and spins there,
 //! * the chain runs from that circle to the mob as interlocking links,
@@ -315,9 +315,9 @@ fn push_plane_quad(
 }
 
 /// The purple seal from the reference art: a jagged cracked outer band with
-/// outward wisps, concentric purple rings, a ring of small white runes, a
-/// rosette of eight branching white glyphs, and a white orb. `u` and `v` span
-/// the plane.
+/// outward wisps and a soft haze, concentric purple rings, a ring of small
+/// white runes, a rosette of eight branching white glyphs, and a white orb with
+/// a lavender bloom. `u` and `v` span the plane.
 fn push_seal(
     lines: &mut Vec<WorldLine>,
     quads: &mut Vec<WorldQuad>,
@@ -371,6 +371,9 @@ fn push_seal(
             WorldDepth::Tested,
         ));
     }
+    // Soft smoky haze around the band: wide low-alpha rings stand in for the glow bloom.
+    push_ring(lines, center, u, v, radius * 1.32, 30, with_alpha(COLOR_SEAL_DIM, alpha * 0.20), 6.0);
+    push_ring(lines, center, u, v, radius * 1.48, 30, with_alpha(COLOR_SEAL_DIM, alpha * 0.10), 9.0);
     // Concentric bands.
     push_ring(lines, center, u, v, radius * 0.98, 30, with_alpha(COLOR_SEAL, alpha), 3.0);
     push_ring(lines, center, u, v, radius * 0.80, 28, with_alpha(COLOR_SEAL_DIM, alpha), 2.0);
@@ -404,7 +407,8 @@ fn push_seal(
             lines.push(WorldLine::new(q0, q2, with_alpha(COLOR_GLYPH, alpha), 1.8, WorldDepth::Tested));
         }
     }
-    // White orb: a solid white core quad with close rings and a soft lavender glow.
+    // White orb: a lavender bloom quad, a solid white core quad, a tight white ring and a halo.
+    push_plane_quad(quads, center, u, v, radius * 0.26, with_alpha(COLOR_SEAL, alpha * 0.22));
     push_plane_quad(quads, center, u, v, radius * 0.11, with_alpha(COLOR_ORB, alpha));
     push_ring(lines, center, u, v, radius * 0.14, 14, with_alpha(COLOR_ORB, alpha), 3.2);
     push_ring(lines, center, u, v, radius * 0.22, 18, with_alpha(COLOR_SEAL, alpha * 0.5), 4.5);
