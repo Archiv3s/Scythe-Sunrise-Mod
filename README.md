@@ -17,20 +17,35 @@ Draft port of the scythe to Sunrise native format. Compiles against SDK 814d486 
 - Driven from `level_tick_post` (server level tick), which decrements the cooldown and applies velocity with `set_delta_movement` + `sync_velocity`.
 - One pull at a time across the server (single global slot in `STATE`).
 
+## Chain effects (client, `submit_custom_geometry`)
+- Drawn as engine world geometry (`WorldLine` / `WorldQuad`, unlit, depth tested), not vanilla particles, so a launcher's low-performance particle setting does not cull them.
+- On right-click the client picks the same cone target and runs the effect from its own `game_time`:
+  - ticks 0-8: an upright purple magic seal (rings, white orb, eight branching white glyphs, tick marks) fades in above the player's head in a vertical plane, growing to full size;
+  - ticks 0-7: 14 red petal quads burst out of the head point and fall;
+  - ticks 1-9: a white splash ring with spikes expands at the head point;
+  - from tick 8: the seal appears flat on the ground at a random spot behind the player (2.2-3.8 blocks back, up to 75 degrees either side of straight behind), spinning slowly;
+  - from tick 8: the chain runs from that ground circle to the mob's chest as interlocking elliptical links in alternating planes (one link per 0.26 blocks);
+  - ticks 8-15: a white slash crescent sweeps out ahead of the player's look, fading.
+- Effect ends at 40 ticks, or earlier if the mob dies or reaches the 1.5-block stop distance.
+- Per-cast randomness is seeded from the start tick and the player's position; there is no rng in the vocab.
+- Not yet verified in game.
+
 ## Sounds
 - ScytheMod has no sound files. Its withering code plays only the vanilla `SoundEvents.WITHER_SKELETON_AMBIENT`.
+- The mod plays `minecraft:block.chain.break` (pitch 1.2) when the chain fires and `minecraft:block.chain.hit` when the mob reaches the stop distance.
 - The Orbital Laser sounds were removed from the plan. They are not withering sounds.
 
 ## Not done
 - **Other abilities.** The Withering Scythe's minion and other abilities are Java code in ScytheMod and are not ported.
 - **Melee crits.** The `critical_hit` hook gets no host handle and no attacker or target id, so the crit burst and crit cut need another hook (`hurt_enemy` or `attack_entity`). `critical_hit` is registered as a no-op.
 - **P-key chain pull.** The SDK's key hooks are client-side. Right-click is used instead; no custom key binding or client-to-server message is written.
-- **Build.** `cargo sunrise-mod check` passes against SDK 814d486 (no errors). `cargo sunrise-mod build` needs a linker, so the real build is done by the GitHub Actions `Build SMOD` workflow. Needs Rust 1.95 or newer.
+- **Build.** The real build is done by the GitHub Actions `Build SMOD` workflow. Needs Rust 1.95 or newer.
 
 ## Hook signatures checked (SDK 814d486, `crates/sunrise-mod-vocab/src/hooks/`)
 - `critical_hit(target_kind, vanilla_critical, critical: &mut bool, damage_multiplier: &mut f32)`, flat, both sides.
 - `right_click_item(&self, host: HostSide, event: &mut RightClickItemEvent) -> Flow`, both sides; `RightClickItemEvent { click: RightClick { player, stack, .. } }`.
 - `level_tick_post(&self, host: HostSide, event: &mut LevelTickPostEvent)`, both sides.
+- `submit_custom_geometry(&self, host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>)`, client; `event.view: WorldRenderView` (`game_time`, `camera_forward()`, `camera_left()`, `camera_up()`), `event.draw.lines(&[WorldLine])`, `event.draw.quads(&[WorldQuad])`.
 - `attack_entity(entity, kind, pos, canceled: &mut bool)`, server, cancelable.
 - `hurt_enemy(stack, entity, kind)`, server, listen only.
 - `input_key(...)`, client, listen only.
