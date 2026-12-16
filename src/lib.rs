@@ -14,10 +14,12 @@
 //!   smoky haze, rune ring, glowing rings, white branching glyphs, white orb
 //!   with a lavender bloom) materializes upright above the player's head
 //!   while the cast bursts into red petal quads and a white splash,
-//! * the seal then appears flat on the ground at a random spot behind the
-//!   player and spins there,
-//! * the chain runs from that circle to the mob as interlocking links,
-//! * a white slash crescent sweeps out ahead of the player as the chain fires.
+//! * the seal then opens as a vertical portal floating behind the player's
+//!   back, its haze pulsing while the chain is live,
+//! * the chain runs from that portal to the mob as interlocking links,
+//! * a white slash crescent sweeps out ahead of the player as the chain fires,
+//! * when the chain ends the portal shrinks and fades while the chain retracts
+//!   back into it.
 
 use std::f64::consts::{PI, TAU};
 use std::ops::ControlFlow;
@@ -55,7 +57,7 @@ const COLOR_ORB: u32 = 0xFFFF_FFFF;
 const COLOR_PETAL: u32 = 0xFFE2_3B57;
 const COLOR_SPLASH: u32 = 0xFFFF_FFFF;
 
-/// Ticks the vertical seal shows above the head before the ground seal appears.
+/// Ticks the vertical seal shows above the head before the back portal opens.
 const SUMMON_TICKS: i64 = 8;
 /// Ticks the red petal burst lasts.
 const PETAL_TICKS: i64 = 7;
@@ -65,17 +67,16 @@ const SPLASH_TICKS: i64 = 9;
 const HEAD_SEAL_RADIUS: f64 = 0.55;
 /// Height above the eyes where the upright seal sits, in blocks.
 const HEAD_SEAL_LIFT: f64 = 1.05;
-/// Radius of the ground seal, in blocks.
-const GROUND_SEAL_RADIUS: f64 = 1.15;
-/// Height above the ground for the flat seal, in blocks.
-const GROUND_SEAL_LIFT: f64 = 0.04;
-/// Random behind-the-player ground circle: distance range, in blocks.
-const BEHIND_MIN_DIST: f64 = 2.2;
-const BEHIND_MAX_DIST: f64 = 3.8;
-/// Random behind-the-player ground circle: spread each side of straight behind.
-const BEHIND_SPREAD: f64 = 75.0;
-/// How fast the ground seal spins, radians per tick.
+/// Radius of the portal seal floating behind the player's back, in blocks.
+const BACK_SEAL_RADIUS: f64 = 0.95;
+/// Height above the feet where the back portal sits, in blocks.
+const BACK_SEAL_LIFT: f64 = 1.15;
+/// Distance behind the player where the back portal floats, in blocks.
+const BACK_SEAL_OFFSET: f64 = 0.55;
+/// How fast the portal spins, radians per tick.
 const SEAL_SPIN: f64 = 0.035;
+/// Ticks the portal takes to close (shrink, fade, chain retract) at the end.
+const CLOSE_TICKS: i64 = 8;
 /// Number of red petals in the cast burst.
 const PETALS: usize = 14;
 /// Ticks the slash crescent stays up.
@@ -104,7 +105,8 @@ struct ClientFx {
     target: EntityRef,
     start_time: Option<i64>,
     origin: Option<[f64; 3]>,
-    spot: Option<[f64; 3]>,
+    close_time: Option<i64>,
+    last_target: Option<[f64; 3]>,
     phase: f64,
     seed: u64,
 }
@@ -317,7 +319,8 @@ fn push_plane_quad(
 /// The purple seal from the reference art: a jagged cracked outer band with
 /// outward wisps and a soft haze, concentric purple rings, a ring of small
 /// white runes, a rosette of eight branching white glyphs, and a white orb with
-/// a lavender bloom. `u` and `v` span the plane.
+/// a lavender bloom. `u` and `v` span the plane. `time` drives the live haze,
+/// wisp flicker and orb bloom pulse.
 fn push_seal(
     lines: &mut Vec<WorldLine>,
     quads: &mut Vec<WorldQuad>,
@@ -327,14 +330,16 @@ fn push_seal(
     radius: f64,
     rot: f64,
     alpha: f64,
+    time: f64,
 ) {
     // Jagged, cracked outer band of purple/white fragments.
     let shards = 36usize;
+    let breathe = 1.0 + 0.018 * (time * 0.27).sin();
     let mut prev = [0.0f64; 3];
     for k in 0..=shards {
         let ang = rot + TAU * k as f64 / shards as f64;
         let h = frac(mix((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x51A7));
-        let r = radius * (1.04 + 0.15 * h);
+        let r = radius * (1.04 + 0.15 * h) * breathe;
         let p = plane_point(center, u, v, r, ang);
         if k > 0 {
             let color = if k % 3 == 0 {
@@ -357,23 +362,51 @@ fn push_seal(
         }
         prev = p;
     }
-    // Wisps of violet energy flaring outward from the band.
+    // Wisps of violet energy flaring outward from the band, flickering.
     for k in 0..10 {
         let ang = rot + TAU * (k as f64 + 0.5) / 10.0;
         let h = frac(mix((k as u64 + 7).wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0x77));
+        let flick = (time * 0.42 + k as f64 * 1.7).sin();
         let p0 = plane_point(center, u, v, radius * 1.19, ang);
-        let p1 = plane_point(center, u, v, radius * (1.28 + 0.14 * h), ang + 0.10 * (h - 0.5));
+        let p1 = plane_point(
+            center,
+            u,
+            v,
+            radius * (1.28 + 0.14 * h + 0.06 * flick),
+            ang + 0.10 * (h - 0.5),
+        );
         lines.push(WorldLine::new(
             p0,
             p1,
-            with_alpha(COLOR_SEAL_DIM, alpha * 0.7),
+            with_alpha(COLOR_SEAL_DIM, alpha * (0.55 + 0.20 * flick)),
             1.6,
             WorldDepth::Tested,
         ));
     }
-    // Soft smoky haze around the band: wide low-alpha rings stand in for the glow bloom.
-    push_ring(lines, center, u, v, radius * 1.32, 30, with_alpha(COLOR_SEAL_DIM, alpha * 0.20), 6.0);
-    push_ring(lines, center, u, v, radius * 1.48, 30, with_alpha(COLOR_SEAL_DIM, alpha * 0.10), 9.0);
+    // Soft smoky haze around the band: wide low-alpha rings stand in for the glow
+    // bloom. They pulse in radius and opacity so the haze reads as alive.
+    let h1 = 0.20 + 0.07 * (time * 0.33).sin();
+    let h2 = 0.10 + 0.05 * (time * 0.27 + 0.8).sin();
+    push_ring(
+        lines,
+        center,
+        u,
+        v,
+        radius * (1.30 + 0.05 * (time * 0.21).sin()),
+        30,
+        with_alpha(COLOR_SEAL_DIM, alpha * h1),
+        6.0,
+    );
+    push_ring(
+        lines,
+        center,
+        u,
+        v,
+        radius * (1.46 + 0.08 * (time * 0.17 + 0.5).sin()),
+        30,
+        with_alpha(COLOR_SEAL_DIM, alpha * h2),
+        9.0,
+    );
     // Concentric bands.
     push_ring(lines, center, u, v, radius * 0.98, 30, with_alpha(COLOR_SEAL, alpha), 3.0);
     push_ring(lines, center, u, v, radius * 0.80, 28, with_alpha(COLOR_SEAL_DIM, alpha), 2.0);
@@ -408,7 +441,14 @@ fn push_seal(
         }
     }
     // White orb: a lavender bloom quad, a solid white core quad, a tight white ring and a halo.
-    push_plane_quad(quads, center, u, v, radius * 0.26, with_alpha(COLOR_SEAL, alpha * 0.22));
+    push_plane_quad(
+        quads,
+        center,
+        u,
+        v,
+        radius * (0.26 + 0.02 * (time * 0.5).sin()),
+        with_alpha(COLOR_SEAL, alpha * 0.22),
+    );
     push_plane_quad(quads, center, u, v, radius * 0.11, with_alpha(COLOR_ORB, alpha));
     push_ring(lines, center, u, v, radius * 0.14, 14, with_alpha(COLOR_ORB, alpha), 3.2);
     push_ring(lines, center, u, v, radius * 0.22, 18, with_alpha(COLOR_SEAL, alpha * 0.5), 4.5);
@@ -590,7 +630,8 @@ impl Hooks for Mod {
                     target,
                     start_time: None,
                     origin: None,
-                    spot: None,
+                    close_time: None,
+                    last_target: None,
                     phase: 0.0,
                     seed: 0,
                 });
@@ -665,8 +706,8 @@ impl Hooks for Mod {
         let _ = target.sync_velocity(server);
     }
 
-    /// Each client frame: draw the summoning seal, the petal burst, the ground
-    /// seal, the chain links and the slash crescent.
+    /// Each client frame: draw the summoning seal, the petal burst, the portal
+    /// behind the player's back, the chain links and the slash crescent.
     fn submit_custom_geometry(&self, host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) {
         let h: &dyn Host = host;
         let view = event.view;
@@ -681,66 +722,58 @@ impl Hooks for Mod {
         };
         let look = look_vector(&rot);
 
-        let (target, age, spot, phase, seed) = {
+        let (target, age, phase, seed, close_age, target_pos_opt) = {
             let mut state = lock();
             let Some(fx) = state.fx.as_mut() else {
                 return;
             };
             let start = *fx.start_time.get_or_insert(game_time);
-            if fx.spot.is_none() || fx.origin.is_none() {
+            if fx.seed == 0 {
                 let seed = mix(
                     (start as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
                         ^ eye[0].to_bits().rotate_left(17)
                         ^ eye[2].to_bits().rotate_left(41),
                 );
-                let (fx_dir, fz_dir) = {
-                    let hl = (look[0] * look[0] + look[2] * look[2]).sqrt();
-                    if hl > 1e-4 {
-                        (look[0] / hl, look[2] / hl)
-                    } else {
-                        (0.0, 1.0)
-                    }
-                };
-                let (bx, bz) = (-fx_dir, -fz_dir);
-                let spread = (frac(mix(seed ^ 0x1111)) - 0.5) * 2.0 * BEHIND_SPREAD.to_radians();
-                let (sa, ca) = spread.sin_cos();
-                let (dx, dz) = (bx * ca - bz * sa, bx * sa + bz * ca);
-                let dist = BEHIND_MIN_DIST
-                    + frac(mix(seed ^ 0x2222)) * (BEHIND_MAX_DIST - BEHIND_MIN_DIST);
                 fx.seed = seed;
                 fx.origin = Some(eye);
                 fx.phase = frac(mix(seed ^ 0x3333)) * TAU;
-                fx.spot = Some([feet[0] + dx * dist, feet[1], feet[2] + dz * dist]);
             }
             let age = game_time - start;
-            (fx.target, age, fx.spot.unwrap_or(feet), fx.phase, fx.seed)
-        };
-        if age < 0 || age > CHAIN_HOLD_TICKS as i64 {
-            lock().fx = None;
-            return;
-        }
-        if target.is_alive(h) != Some(true) {
-            lock().fx = None;
-            return;
-        }
-        let Some(target_pos) = target.position(h) else {
-            lock().fx = None;
-            return;
-        };
-        {
-            let dx = target_pos[0] - eye[0];
-            let dy = target_pos[1] - eye[1];
-            let dz = target_pos[2] - eye[2];
-            if (dx * dx + dy * dy + dz * dz).sqrt() <= CHAIN_STOP_DISTANCE {
-                lock().fx = None;
+            let target_pos = fx.target.position(h);
+            if let Some(tp) = target_pos {
+                fx.last_target = Some(tp);
+            }
+            if fx.close_time.is_none() {
+                let dead = fx.target.is_alive(h) != Some(true);
+                let close = match target_pos {
+                    Some(tp) => {
+                        let dx = tp[0] - eye[0];
+                        let dy = tp[1] - eye[1];
+                        let dz = tp[2] - eye[2];
+                        (dx * dx + dy * dy + dz * dz).sqrt() <= CHAIN_STOP_DISTANCE
+                    }
+                    None => true,
+                };
+                if dead || close || age >= CHAIN_HOLD_TICKS as i64 - CLOSE_TICKS {
+                    fx.close_time = Some(game_time);
+                }
+            }
+            let target = fx.target;
+            let phase = fx.phase;
+            let seed = fx.seed;
+            let last = fx.last_target;
+            let close_age = fx.close_time.map(|ct| game_time - ct);
+            if close_age.map_or(false, |c| c >= CLOSE_TICKS) {
+                state.fx = None;
                 return;
             }
-        }
+            (target, age, phase, seed, close_age, last)
+        };
 
         let mut lines: Vec<WorldLine> = Vec::with_capacity(640);
         let mut quads: Vec<WorldQuad> = Vec::with_capacity(32);
 
-        // Horizontal forward from the player's rotation, for the upright seal plane.
+        // Horizontal forward from the player's rotation, for the seal planes.
         let hl = (look[0] * look[0] + look[2] * look[2]).sqrt();
         let (fwd_x, fwd_z) = if hl > 1e-4 {
             (look[0] / hl, look[2] / hl)
@@ -768,6 +801,7 @@ impl Hooks for Mod {
                     radius,
                     phase + age as f64 * 0.22,
                     alpha,
+                    age as f64,
                 );
             }
         }
@@ -792,27 +826,52 @@ impl Hooks for Mod {
                 lines.push(WorldLine::new(p0, p1, with_alpha(COLOR_SPLASH, alpha), 2.0, WorldDepth::Tested));
             }
         }
-        // 4. Ground seal at the random spot behind the player, and the chain from it.
+        // 4. Portal floating vertically behind the player's back, with the chain
+        //    coming out of it. Its haze pulses while it is open, and when the
+        //    chain ends the portal shrinks and fades as the chain retracts into it.
         if age >= SUMMON_TICKS {
-            let ground = [spot[0], spot[1] + GROUND_SEAL_LIFT, spot[2]];
-            let alpha = (((age - SUMMON_TICKS) as f64 + 1.0) / 3.0).min(1.0);
-            push_seal(
-                &mut lines,
-                &mut quads,
-                ground,
-                [1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0],
-                GROUND_SEAL_RADIUS,
-                phase + age as f64 * SEAL_SPIN,
-                alpha,
-            );
-            push_chain(
-                &mut lines,
-                [ground[0], ground[1] + 0.05, ground[2]],
-                [target_pos[0], target_pos[1] + 1.0, target_pos[2]],
-                COLOR_CHAIN,
-                2.6,
-            );
+            let back = [-fwd_x, 0.0, -fwd_z];
+            let portal_center = [
+                feet[0] + back[0] * BACK_SEAL_OFFSET,
+                feet[1] + BACK_SEAL_LIFT,
+                feet[2] + back[2] * BACK_SEAL_OFFSET,
+            ];
+            let u_back = [-fwd_z, 0.0, fwd_x];
+            let v_back = [0.0, 1.0, 0.0];
+            let open = ((age - SUMMON_TICKS + 1) as f64 / 4.0).min(1.0);
+            let (close_scale, close_alpha, retract) = match close_age {
+                Some(c) => {
+                    let t = (c as f64 / CLOSE_TICKS as f64).clamp(0.0, 1.0);
+                    (1.0 - 0.85 * t, 1.0 - t, t)
+                }
+                None => (1.0, 1.0, 0.0),
+            };
+            let alpha = ((open * 2.0).min(1.0) * close_alpha).clamp(0.0, 1.0);
+            let radius = BACK_SEAL_RADIUS * (0.30 + 0.70 * open) * close_scale;
+            if alpha > 0.01 && radius > 0.05 {
+                push_seal(
+                    &mut lines,
+                    &mut quads,
+                    portal_center,
+                    u_back,
+                    v_back,
+                    radius,
+                    phase + age as f64 * SEAL_SPIN + close_age.unwrap_or(0) as f64 * 0.12,
+                    alpha,
+                    game_time as f64,
+                );
+            }
+            if let Some(tp) = target_pos_opt {
+                let chest = [tp[0], tp[1] + 1.0, tp[2]];
+                if retract < 1.0 {
+                    let chain_end = [
+                        portal_center[0] + (chest[0] - portal_center[0]) * (1.0 - retract),
+                        portal_center[1] + (chest[1] - portal_center[1]) * (1.0 - retract),
+                        portal_center[2] + (chest[2] - portal_center[2]) * (1.0 - retract),
+                    ];
+                    push_chain(&mut lines, portal_center, chain_end, COLOR_CHAIN, 2.6);
+                }
+            }
         }
         // 5. White slash crescent sweeping out ahead of the player as the chain fires.
         if age >= SUMMON_TICKS {
