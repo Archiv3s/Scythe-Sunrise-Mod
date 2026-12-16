@@ -13,21 +13,20 @@ Draft port of the scythe to Sunrise native format. Compiles against SDK 814d486 
 - Server-side `right_click_item` hook. Only fires when the held stack is `scythe:withering_scythe`.
 - Finds the nearest living non-player mob within 16 blocks and inside a 30-degree cone ahead of the player's look direction.
 - Pulls it toward the player's eyes for up to 40 ticks (2 s), stopping at 1.5 blocks, on death, or when the owner is gone.
-- 5 second cooldown per player; the cooldown only starts when a target is found.
-- Driven from `level_tick_post` (server level tick), which decrements the cooldown and applies velocity with `set_delta_movement` + `sync_velocity`.
-- One pull at a time across the server (single global slot in `STATE`).
+- No cooldown: every right-click that finds a target starts its own pull, so you can stack several chains. The server keeps a `Vec<Pull>` and `level_tick_post` ticks each down separately.
+- Driven from `level_tick_post` (server level tick), which applies velocity with `set_delta_movement` + `sync_velocity`.
 
 ## Chain effects (client, `submit_custom_geometry`)
 - Drawn as engine world geometry (`WorldLine` / `WorldQuad`, unlit, depth tested), not vanilla particles, so a launcher's low-performance particle setting does not cull them.
 - The seal is drawn layer by layer to match the reference art: a jagged cracked outer band of purple/white fragments with inward cracks and outward violet wisps, concentric purple rings (0.98x, 0.80x, 0.32x), a ring of 24 small white rune zigzags, a rosette of eight branching white glyphs, a solid white orb quad with a tight white ring and a soft lavender halo ring.
 - The seal is alive while open: the outer band breathes, the wisps flicker, the two haze rings pulse in radius and opacity, and the orb bloom pulses.
-- On right-click the client picks the same cone target and runs the effect from its own `game_time`:
-  - tick 0: exactly one seal opens directly on the player's back at the spot the spell was cast (0.40 blocks behind, centered 1.15 blocks above the feet, radius 0.95), in a vertical plane parallel to the player's back. It is fixed in the world and does not follow the player, and there is no head seal, petal burst or splash any more;
-  - the seal fades in and grows over 4 ticks, then spins slowly;
-  - the chain runs from the portal to the mob's chest as interlocking elliptical links. For the first 6 ticks it shoots out along a slight curve (lateral bulge 10% of its length, downward droop 6%); that curve fades to straight as it attaches, and while attached the chain is a straight taut line that shortens as the mob is pulled in;
-  - ticks 0-6: a white slash crescent sweeps out ahead of the player's look, fading.
-- When the chain ends (mob dies, reaches the 1.5-block stop distance, or the 40-tick hold runs out), the last 8 ticks close the portal: it shrinks to about a quarter size and fades to zero, while the chain retracts into the portal. The portal closes 8 ticks before the server pull ends so the chain is inside it when the hold expires.
-- Per-cast randomness is only the seal's spin phase; there is no rng in the vocab.
+- On right-click the client picks the same cone target and appends a new effect to a list (`Vec<ClientFx>`); each cast has its own start time, spawn point, target and close timer, so recasts stack instead of replacing the previous one.
+- Each cast's spawn point is random on all three axes behind the player's back: 1.1 to 3.4 blocks back, sideways up to 60% of that distance, centre 1.05 to 2.3 blocks above the feet, plus a random tilt of up to 0.5 rad around the vertical axis. It is fixed in the world and does not follow the player.
+- The seal fades in and grows over 4 ticks, then spins slowly.
+- The chain runs from the seal to the mob's chest as interlocking elliptical links. For the first 6 ticks it shoots out along a slight curve (lateral bulge 10% of its length, downward droop 6%); that curve fades to straight as it attaches, and while attached the chain is a straight taut line that shortens as the mob is pulled in.
+- The slash crescent was removed.
+- When a chain ends (mob dies, reaches the 1.5-block stop distance, or the 40-tick hold runs out), the last 8 ticks close its seal: it shrinks to about a quarter size and fades to zero, while the chain retracts into the seal. Each seal closes 8 ticks before its own server pull ends.
+- Per-cast randomness comes from a counter nonce plus the start time; there is no rng in the vocab.
 - Not yet verified in game.
 
 ## Sounds
