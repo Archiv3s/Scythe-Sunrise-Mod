@@ -655,53 +655,60 @@ impl Hooks for Mod {
         let host: &dyn Host = &*server;
         let mut state = lock();
         let mut pulls = std::mem::take(&mut state.pulls);
-        pulls.retain_mut(|p| {
-            p.ticks_left -= 1;
-            if p.ticks_left <= 0 {
-                return false;
-            }
-            let target = p.target;
-            let owner_entity = p.owner_entity;
-            let alive = target.is_alive(host) == Some(true);
-            if !alive {
-                return false;
-            }
-            let level = target.level(host);
-            let (Some(pos), Some(eye)) = (target.position(host), owner_entity.eye_position(host)) else {
-                return false;
-            };
-            let dx = eye[0] - pos[0];
-            let dy = eye[1] - pos[1];
-            let dz = eye[2] - pos[2];
-            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-            if dist <= CHAIN_STOP_DISTANCE {
-                if let Some(level) = level {
-                    let _ = level.play_sound(
-                        server,
-                        CHAIN_SOUND_HIT,
-                        pos,
-                        SoundSource::Players,
-                        1.0,
-                        1.0,
-                        None,
-                    );
+        let mut i = 0usize;
+        while i < pulls.len() {
+            pulls[i].ticks_left -= 1;
+            let ticks_left = pulls[i].ticks_left;
+            let target = pulls[i].target;
+            let owner_entity = pulls[i].owner_entity;
+            let mut keep = ticks_left > 0 && target.is_alive(host) == Some(true);
+            let mut pos_eye: Option<([f64; 3], [f64; 3])> = None;
+            if keep {
+                match (target.position(host), owner_entity.eye_position(host)) {
+                    (Some(pos), Some(eye)) => pos_eye = Some((pos, eye)),
+                    _ => keep = false,
                 }
-                return false;
             }
-            if dist > CHAIN_RANGE * 2.0 || dist <= 0.0 {
-                return false;
+            if keep {
+                if let Some((pos, eye)) = pos_eye {
+                    let dx = eye[0] - pos[0];
+                    let dy = eye[1] - pos[1];
+                    let dz = eye[2] - pos[2];
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                    if dist <= CHAIN_STOP_DISTANCE {
+                        if let Some(level) = target.level(host) {
+                            let _ = level.play_sound(
+                                server,
+                                CHAIN_SOUND_HIT,
+                                pos,
+                                SoundSource::Players,
+                                1.0,
+                                1.0,
+                                None,
+                            );
+                        }
+                        keep = false;
+                    } else if dist > CHAIN_RANGE * 2.0 || dist <= 0.0 {
+                        keep = false;
+                    } else {
+                        let inv = 1.0 / dist;
+                        let speed = (dist * 0.08).clamp(0.05, PULL_SPEED_MAX);
+                        let velocity = [dx * inv * speed, dy * inv * speed, dz * inv * speed];
+                        let _ = target.set_delta_movement(server, velocity);
+                        let _ = target.sync_velocity(server);
+                    }
+                }
             }
-            let inv = 1.0 / dist;
-            let speed = (dist * 0.08).clamp(0.05, PULL_SPEED_MAX);
-            let velocity = [dx * inv * speed, dy * inv * speed, dz * inv * speed];
-            let _ = target.set_delta_movement(server, velocity);
-            let _ = target.sync_velocity(server);
-            true
-        });
+            if keep {
+                i += 1;
+            } else {
+                pulls.swap_remove(i);
+            }
+        }
         state.pulls = pulls;
     }
 
-    /// Each client frame: draw every live seal portal, its chain links.
+    /// Each client frame: draw every live seal portal and its chain links.
     fn submit_custom_geometry(&self, host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) {
         let h: &dyn Host = host;
         let view = event.view;
