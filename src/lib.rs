@@ -1,11 +1,11 @@
 //! Scythe: Sunrise native mod, pinned to SDK 814d486.
 //!
 //! Right-clicking with the Withering Scythe starts a chain pull: the nearest
-//! living mob in a narrow cone ahead of the player is pulled toward the
-//! player's eyes for up to 40 ticks (2 seconds), stopping when it gets within
-//! 1.5 blocks or dies. Every cast is its own pull: recasting while an earlier
-//! chain is still live opens another seal and starts another pull, and each
-//! seal and chain closes on its own timer.
+//! living mob in a narrow cone ahead of the player is pulled toward the seal
+//! portal that opened for it. Each cast opens a seal at a random spot within
+//! 3.6 blocks of the player, the seal's plane turns on any axis to face the
+//! target, and the pull lasts up to 40 ticks (2 seconds). At most three seals
+//! can be live at once and every cast starts a 12-second cooldown.
 //!
 //! Effects are drawn by the client as engine world geometry (unlit lines and
 //! quads submitted from `submit_custom_geometry`), not vanilla particles, so
@@ -14,8 +14,10 @@
 //! * each cast opens a purple magic seal (jagged cracked outer band with
 //!   outward wisps and a smoky haze, rune ring, glowing rings, white
 //!   branching glyphs, white orb with a lavender bloom) at a random x/y/z
-//!   spot behind the player's back, and it stays where it spawned while its
-//!   chain is live,
+//!   spot within 3.6 blocks of the player, and it stays where it spawned
+//!   while its chain is live,
+//! * the seal's plane is oriented on any axis so its face looks at the
+//!   target, and re-aims every frame while the mob moves,
 //! * the chain shoots out of that seal in a slight curve toward the mob,
 //!   straightens when it attaches, and retracts back into the seal as the
 //!   seal shrinks and fades once the chain ends.
@@ -36,10 +38,14 @@ const CHAIN_RANGE: f64 = 16.0;
 const CHAIN_CONE_DOT: f64 = 0.866_025_4;
 /// How long the target is held, in ticks (2 seconds).
 const CHAIN_HOLD_TICKS: i32 = 40;
-/// The pull stops once the mob is this close to the player's eyes.
+/// The pull stops once the mob is this close to the seal's centre.
 const CHAIN_STOP_DISTANCE: f64 = 1.5;
 /// Fastest pull speed, blocks per tick.
 const PULL_SPEED_MAX: f64 = 0.8;
+/// Most seals that can be live at once.
+const MAX_ACTIVE_PULLS: usize = 3;
+/// Cooldown after a cast, in ticks (12 seconds).
+const COOLDOWN_TICKS: i64 = 240;
 /// Sound played when the chain fires.
 const CHAIN_SOUND_START: &str = "minecraft:block.chain.break";
 /// Sound played when the chain reaches the mob.
@@ -58,20 +64,16 @@ const EXTEND_TICKS: i64 = 6;
 const CHAIN_CURVE_LATERAL: f64 = 0.10;
 /// Downward droop of the curving chain at its middle, as a fraction of its length.
 const CHAIN_CURVE_DROOP: f64 = 0.06;
-/// Radius of the portal seal, in blocks.
-const BACK_SEAL_RADIUS: f64 = 0.95;
-/// Nearest distance behind the player where a seal can open, in blocks.
-const SEAL_SPAWN_MIN_BACK: f64 = 1.1;
-/// Farthest distance behind the player where a seal can open, in blocks.
-const SEAL_SPAWN_MAX_BACK: f64 = 3.4;
-/// Sideways spread of the spawn to either side, as a fraction of its distance back.
-const SEAL_SPAWN_SIDE_FRAC: f64 = 0.6;
-/// Lowest height of the seal's centre above the feet, in blocks.
-const SEAL_SPAWN_LOW: f64 = 1.05;
-/// Highest height of the seal's centre above the feet, in blocks.
-const SEAL_SPAWN_HIGH: f64 = 2.3;
-/// Random tilt of the seal plane around the vertical axis, in radians.
-const SEAL_SPAWN_YAW: f64 = 0.5;
+/// Radius of the seal portal, in blocks.
+const SEAL_RADIUS: f64 = 0.95;
+/// Farthest distance from the player a seal can open, in blocks.
+const SEAL_SPAWN_RADIUS: f64 = 3.6;
+/// Nearest distance from the player a seal can open, in blocks.
+const SEAL_SPAWN_MIN: f64 = 1.0;
+/// Height above the feet the spawn ball is centred on, in blocks.
+const SEAL_SPAWN_CENTER_Y: f64 = 1.2;
+/// Lowest height of a seal's centre above the feet, in blocks.
+const SEAL_SPAWN_FLOOR: f64 = 0.4;
 /// Ticks the portal takes to open at the spawn spot.
 const PORTAL_OPEN_TICKS: i64 = 4;
 /// How fast the portal spins, radians per tick.
@@ -83,25 +85,26 @@ struct Pull {
     owner_entity: EntityRef,
     target: EntityRef,
     ticks_left: i32,
+    center: [f64; 3],
 }
 
 /// The client's copy of one chain effect, started by its own right-click.
 struct ClientFx {
     target: EntityRef,
     start_time: Option<i64>,
-    portal_center: Option<[f64; 3]>,
-    portal_u: Option<[f64; 3]>,
+    center: [f64; 3],
     close_time: Option<i64>,
     last_target: Option<[f64; 3]>,
     phase: f64,
-    seed: u64,
-    nonce: u64,
 }
 
 struct State {
     pulls: Vec<Pull>,
     fx: Vec<ClientFx>,
     casts: u64,
+    cooldown_ticks: i64,
+    client_now: i64,
+    client_cooldown_until: i64,
 }
 
 const fn new_state() -> State {
@@ -109,6 +112,9 @@ const fn new_state() -> State {
         pulls: Vec::new(),
         fx: Vec::new(),
         casts: 0,
+        cooldown_ticks: 0,
+        client_now: 0,
+        client_cooldown_until: -1_000_000,
     }
 }
 
@@ -207,6 +213,39 @@ fn mix(mut z: u64) -> u64 {
 
 fn frac(x: u64) -> f64 {
     (x >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Position rounded to half-block units, so client and server derive the same
+/// seed even when their copies of the player position differ by a hair.
+fn quant(v: f64) -> u64 {
+    ((v * 2.0).round() as i64) as u64
+}
+
+fn seed_for(nonce: u64, eye: [f64; 3], feet: [f64; 3]) -> u64 {
+    mix(nonce.wrapping_mul(0xD6E8_FEB8_6659_FD93)
+        ^ quant(eye[0]).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ quant(eye[1]).rotate_left(21)
+        ^ quant(eye[2]).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ quant(feet[0]).rotate_left(11)
+        ^ quant(feet[2]).rotate_left(37))
+}
+
+/// Random seal centre anywhere within `SEAL_SPAWN_RADIUS` blocks of the player:
+/// a uniform direction in a ball of radius 1.0 to 3.6 centred on the chest.
+/// Fixed at cast time; both sides call this with the same seed.
+fn spawn_center(seed: u64, feet: [f64; 3]) -> [f64; 3] {
+    let r1 = frac(mix(seed ^ 0x1111));
+    let r2 = frac(mix(seed ^ 0x2222));
+    let r3 = frac(mix(seed ^ 0x4444));
+    let z = r1 * 2.0 - 1.0;
+    let a = r2 * TAU;
+    let horiz = (1.0 - z * z).max(0.0).sqrt();
+    let dir = [horiz * a.cos(), z, horiz * a.sin()];
+    let r = SEAL_SPAWN_MIN + (SEAL_SPAWN_RADIUS - SEAL_SPAWN_MIN) * r3.cbrt();
+    let cx = feet[0] + dir[0] * r;
+    let cy = (feet[1] + SEAL_SPAWN_CENTER_Y + dir[1] * r).max(feet[1] + SEAL_SPAWN_FLOOR);
+    let cz = feet[2] + dir[2] * r;
+    [cx, cy, cz]
 }
 
 // --- geometry helpers ---
@@ -571,7 +610,7 @@ impl Hooks for Mod {
     }
 
     /// Right-click with the Withering Scythe: chain the nearest mob in the cone ahead.
-    /// Every cast is its own pull, so recasting stacks another chain.
+    /// Up to three seals live at once; every successful cast starts a 12 s cooldown.
     fn right_click_item(&self, host: HostSide<'_>, event: &mut RightClickItemEvent<'_>) -> Flow {
         match host {
             HostSide::Server(server) => {
@@ -591,10 +630,28 @@ impl Hooks for Mod {
                 let Some(target) = server_chain_target(host, me, eye, look) else {
                     return Flow::Continue;
                 };
-                let Some(level) = me.level(host) else {
+                let Some(feet) = me.position(host) else {
                     return Flow::Continue;
                 };
-                if let Some(pos) = target.position(host) {
+                let sound_pos = target.position(host);
+                let level = me.level(host);
+                {
+                    let mut state = lock();
+                    if state.pulls.len() >= MAX_ACTIVE_PULLS || state.cooldown_ticks > 0 {
+                        return Flow::Continue;
+                    }
+                    state.casts = state.casts.wrapping_add(1);
+                    let nonce = state.casts;
+                    state.cooldown_ticks = COOLDOWN_TICKS;
+                    let center = spawn_center(seed_for(nonce, eye, feet), feet);
+                    state.pulls.push(Pull {
+                        owner_entity: me,
+                        target,
+                        ticks_left: CHAIN_HOLD_TICKS,
+                        center,
+                    });
+                }
+                if let (Some(level), Some(pos)) = (level, sound_pos) {
                     let _ = level.play_sound(
                         server,
                         CHAIN_SOUND_START,
@@ -605,11 +662,6 @@ impl Hooks for Mod {
                         None,
                     );
                 }
-                lock().pulls.push(Pull {
-                    owner_entity: me,
-                    target,
-                    ticks_left: CHAIN_HOLD_TICKS,
-                });
                 Flow::Continue
             }
             HostSide::Client(client) => {
@@ -627,32 +679,43 @@ impl Hooks for Mod {
                 let Some(target) = client_chain_target(host, me, eye, look) else {
                     return Flow::Continue;
                 };
+                let Some(feet) = me.position(host) else {
+                    return Flow::Continue;
+                };
                 let mut state = lock();
+                if state.fx.len() >= MAX_ACTIVE_PULLS || state.client_now < state.client_cooldown_until {
+                    return Flow::Continue;
+                }
                 state.casts = state.casts.wrapping_add(1);
                 let nonce = state.casts;
+                state.client_cooldown_until = state.client_now + COOLDOWN_TICKS;
+                let seed = seed_for(nonce, eye, feet);
+                let center = spawn_center(seed, feet);
+                let phase = frac(mix(seed ^ 0x3333)) * TAU;
                 state.fx.push(ClientFx {
                     target,
                     start_time: None,
-                    portal_center: None,
-                    portal_u: None,
+                    center,
                     close_time: None,
                     last_target: None,
-                    phase: 0.0,
-                    seed: 0,
-                    nonce,
+                    phase,
                 });
                 Flow::Continue
             }
         }
     }
 
-    /// Each server level tick: pull every held mob toward its caster.
+    /// Each server level tick: tick the cooldown and pull every held mob toward
+    /// the seal that caught it.
     fn level_tick_post(&self, host: HostSide<'_>, event: &mut LevelTickPostEvent) {
         let _ = event;
         let HostSide::Server(server) = host else {
             return;
         };
         let mut state = lock();
+        if state.cooldown_ticks > 0 {
+            state.cooldown_ticks -= 1;
+        }
         let mut pulls = std::mem::take(&mut state.pulls);
         let mut i = 0usize;
         while i < pulls.len() {
@@ -660,24 +723,25 @@ impl Hooks for Mod {
             let ticks_left = pulls[i].ticks_left;
             let target = pulls[i].target;
             let owner_entity = pulls[i].owner_entity;
+            let center = pulls[i].center;
             let mut keep = ticks_left > 0;
-            let mut pos_eye: Option<([f64; 3], [f64; 3])> = None;
+            let mut pos_cur: Option<[f64; 3]> = None;
             if keep {
                 let host: &dyn Host = &*server;
-                if target.is_alive(host) == Some(true) {
-                    match (target.position(host), owner_entity.eye_position(host)) {
-                        (Some(pos), Some(eye)) => pos_eye = Some((pos, eye)),
-                        _ => keep = false,
+                if target.is_alive(host) == Some(true) && owner_entity.eye_position(host).is_some() {
+                    match target.position(host) {
+                        Some(p) => pos_cur = Some(p),
+                        None => keep = false,
                     }
                 } else {
                     keep = false;
                 }
             }
             if keep {
-                if let Some((pos, eye)) = pos_eye {
-                    let dx = eye[0] - pos[0];
-                    let dy = eye[1] - pos[1];
-                    let dz = eye[2] - pos[2];
+                if let Some(pos) = pos_cur {
+                    let dx = center[0] - pos[0];
+                    let dy = center[1] - pos[1];
+                    let dz = center[2] - pos[2];
                     let dist = (dx * dx + dy * dy + dz * dz).sqrt();
                     if dist <= CHAIN_STOP_DISTANCE {
                         let level = {
@@ -696,7 +760,7 @@ impl Hooks for Mod {
                             );
                         }
                         keep = false;
-                    } else if dist > CHAIN_RANGE * 2.0 || dist <= 0.0 {
+                    } else if dist <= 0.0 || dist > CHAIN_RANGE * 2.0 + 8.0 {
                         keep = false;
                     } else {
                         let inv = 1.0 / dist;
@@ -721,35 +785,23 @@ impl Hooks for Mod {
         let h: &dyn Host = host;
         let view = event.view;
         let game_time = view.game_time;
+        {
+            let mut state = lock();
+            state.client_now = game_time;
+        }
         let Some(owner) = host.camera_entity() else {
             return;
         };
-        let (Some(eye), Some(feet), Some(rot)) =
-            (owner.eye_position(h), owner.position(h), owner.rotation(h))
-        else {
+        let Some(eye) = owner.eye_position(h) else {
             return;
         };
-        let look = look_vector(&rot);
-        // Horizontal forward/backward and side from the player's rotation, for
-        // the random spawn area behind the back.
-        let hl = (look[0] * look[0] + look[2] * look[2]).sqrt();
-        let (fwd_x, fwd_z) = if hl > 1e-4 {
-            (look[0] / hl, look[2] / hl)
-        } else {
-            (0.0, 1.0)
-        };
-        let back_x = -fwd_x;
-        let back_z = -fwd_z;
-        let side_x = -fwd_z;
-        let side_z = fwd_x;
 
         struct FxDraw {
             age: i64,
             phase: f64,
             close_age: Option<i64>,
             target_pos: Option<[f64; 3]>,
-            portal_center: [f64; 3],
-            portal_u: [f64; 3],
+            center: [f64; 3],
         }
 
         let mut draws: Vec<FxDraw> = Vec::new();
@@ -757,40 +809,6 @@ impl Hooks for Mod {
             let mut state = lock();
             state.fx.retain_mut(|fx| {
                 let start = *fx.start_time.get_or_insert(game_time);
-                if fx.seed == 0 {
-                    let seed = mix(
-                        (start as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                            ^ eye[0].to_bits().rotate_left(17)
-                            ^ eye[2].to_bits().rotate_left(41)
-                            ^ fx.nonce.wrapping_mul(0xD6E8_FEB8_6659_FD93),
-                    );
-                    fx.seed = seed;
-                    fx.phase = frac(mix(seed ^ 0x3333)) * TAU;
-                    // The seal opens at a random x/y/z spot behind the player's
-                    // back: random distance back, random sideways spread, random
-                    // height, and a random tilt of its plane. It is fixed in the
-                    // world and does not follow the player.
-                    let r1 = frac(mix(seed ^ 0x1111));
-                    let r2 = frac(mix(seed ^ 0x2222));
-                    let r3 = frac(mix(seed ^ 0x4444));
-                    let r4 = frac(mix(seed ^ 0x5555));
-                    let back_dist =
-                        SEAL_SPAWN_MIN_BACK + (SEAL_SPAWN_MAX_BACK - SEAL_SPAWN_MIN_BACK) * r1;
-                    let side_off = (r2 * 2.0 - 1.0) * back_dist * SEAL_SPAWN_SIDE_FRAC;
-                    let height = SEAL_SPAWN_LOW + (SEAL_SPAWN_HIGH - SEAL_SPAWN_LOW) * r3;
-                    fx.portal_center = Some([
-                        feet[0] + back_x * back_dist + side_x * side_off,
-                        feet[1] + height,
-                        feet[2] + back_z * back_dist + side_z * side_off,
-                    ]);
-                    let yaw = (r4 * 2.0 - 1.0) * SEAL_SPAWN_YAW;
-                    let (sy, cy) = yaw.sin_cos();
-                    fx.portal_u = Some([
-                        side_x * cy + back_x * sy,
-                        0.0,
-                        side_z * cy + back_z * sy,
-                    ]);
-                }
                 let age = game_time - start;
                 let target_pos = fx.target.position(h);
                 if let Some(tp) = target_pos {
@@ -800,9 +818,9 @@ impl Hooks for Mod {
                     let dead = fx.target.is_alive(h) != Some(true);
                     let close = match target_pos {
                         Some(tp) => {
-                            let dx = tp[0] - eye[0];
-                            let dy = tp[1] - eye[1];
-                            let dz = tp[2] - eye[2];
+                            let dx = tp[0] - fx.center[0];
+                            let dy = tp[1] - fx.center[1];
+                            let dz = tp[2] - fx.center[2];
                             (dx * dx + dy * dy + dz * dz).sqrt() <= CHAIN_STOP_DISTANCE
                         }
                         None => true,
@@ -820,8 +838,7 @@ impl Hooks for Mod {
                     phase: fx.phase,
                     close_age,
                     target_pos: fx.last_target,
-                    portal_center: fx.portal_center.unwrap_or(eye),
-                    portal_u: fx.portal_u.unwrap_or([side_x, 0.0, side_z]),
+                    center: fx.center,
                 });
                 true
             });
@@ -832,11 +849,28 @@ impl Hooks for Mod {
 
         let mut lines: Vec<WorldLine> = Vec::with_capacity(640 * draws.len());
         let mut quads: Vec<WorldQuad> = Vec::with_capacity(32 * draws.len());
-        let v_up = [0.0, 1.0, 0.0];
 
         for d in &draws {
-            // 1. The seal portal at its own spawn spot. It grows in, its haze
-            //    pulses while open, and when its chain ends it shrinks and fades.
+            // 1. The seal portal at its own spawn spot. Its plane turns on any
+            //    axis to face the target (re-aimed every frame), grows in, its
+            //    haze pulses while open, and when its chain ends it shrinks and fades.
+            let aim = match d.target_pos {
+                Some(tp) => [tp[0], tp[1] + 1.0, tp[2]],
+                None => eye,
+            };
+            let n = normalize([
+                aim[0] - d.center[0],
+                aim[1] - d.center[1],
+                aim[2] - d.center[2],
+            ]);
+            let helper = if n[1].abs() > 0.92 {
+                [1.0, 0.0, 0.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            let u = normalize(cross(n, helper));
+            let v = normalize(cross(n, u));
+
             let open = ((d.age as f64 + 1.0) / PORTAL_OPEN_TICKS as f64).min(1.0);
             let (close_scale, close_alpha, retract) = match d.close_age {
                 Some(c) => {
@@ -846,14 +880,14 @@ impl Hooks for Mod {
                 None => (1.0, 1.0, 0.0),
             };
             let alpha = ((open * 2.0).min(1.0) * close_alpha).clamp(0.0, 1.0);
-            let radius = BACK_SEAL_RADIUS * (0.30 + 0.70 * open) * close_scale;
+            let radius = SEAL_RADIUS * (0.30 + 0.70 * open) * close_scale;
             if alpha > 0.01 && radius > 0.05 {
                 push_seal(
                     &mut lines,
                     &mut quads,
-                    d.portal_center,
-                    d.portal_u,
-                    v_up,
+                    d.center,
+                    u,
+                    v,
                     radius,
                     d.phase + d.age as f64 * SEAL_SPIN + d.close_age.unwrap_or(0) as f64 * 0.12,
                     alpha,
@@ -867,16 +901,16 @@ impl Hooks for Mod {
                 let chest = [tp[0], tp[1] + 1.0, tp[2]];
                 if retract < 1.0 {
                     let chain_end = [
-                        d.portal_center[0] + (chest[0] - d.portal_center[0]) * (1.0 - retract),
-                        d.portal_center[1] + (chest[1] - d.portal_center[1]) * (1.0 - retract),
-                        d.portal_center[2] + (chest[2] - d.portal_center[2]) * (1.0 - retract),
+                        d.center[0] + (chest[0] - d.center[0]) * (1.0 - retract),
+                        d.center[1] + (chest[1] - d.center[1]) * (1.0 - retract),
+                        d.center[2] + (chest[2] - d.center[2]) * (1.0 - retract),
                     ];
                     if d.age < EXTEND_TICKS {
                         let t = (d.age as f64 / EXTEND_TICKS as f64).clamp(0.0, 1.0);
-                        let bend = chain_bend(d.portal_center, chain_end, 1.0 - t * t);
+                        let bend = chain_bend(d.center, chain_end, 1.0 - t * t);
                         push_chain_curve(
                             &mut lines,
-                            d.portal_center,
+                            d.center,
                             chain_end,
                             bend,
                             t.max(0.10),
@@ -886,7 +920,7 @@ impl Hooks for Mod {
                     } else {
                         push_chain_curve(
                             &mut lines,
-                            d.portal_center,
+                            d.center,
                             chain_end,
                             [0.0, 0.0, 0.0],
                             1.0,
