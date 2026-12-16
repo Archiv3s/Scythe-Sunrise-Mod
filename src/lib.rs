@@ -6,14 +6,19 @@
 //! 1.5 blocks or dies. The chain has a 5 second cooldown and only starts when
 //! it finds a target.
 //!
-//! The effects are drawn by the client as engine world geometry (unlit lines
-//! and quads submitted from `submit_custom_geometry`), not as vanilla
-//! particles, so they are not dropped when a launcher's low-performance mode
-//! culls particles: a sagging chain line from the hand to the mob, two loops
-//! of chain links on the ground under the player, and a white slash crescent
-//! that sweeps out ahead of the player as the chain fires.
+//! Effects are drawn by the client as engine world geometry (unlit lines and
+//! quads submitted from `submit_custom_geometry`), not vanilla particles, so
+//! a launcher's low-performance particle setting does not cull them:
+//!
+//! * a purple magic seal (glowing rings, white branching glyphs, white orb)
+//!   materializes upright above the player's head while the cast bursts into
+//!   red petal quads and a white splash,
+//! * the seal then appears flat on the ground at a random spot behind the
+//!   player and spins there,
+//! * the chain runs from that circle to the mob as interlocking links,
+//! * a white slash crescent sweeps out ahead of the player as the chain fires.
 
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::f64::consts::{PI, TAU};
 use std::ops::ControlFlow;
 use std::sync::Mutex;
 
@@ -40,24 +45,38 @@ const CHAIN_SOUND_START: &str = "minecraft:block.chain.break";
 /// Sound played when the chain reaches the mob.
 const CHAIN_SOUND_HIT: &str = "minecraft:block.chain.hit";
 
-/// Packed 0xAARRGGBB colour of the chain lines (near-black purple).
-const CHAIN_COLOR: u32 = 0xFF2B_2433;
-/// Width of a chain line in pixels.
-const CHAIN_WIDTH: f32 = 3.5;
-/// Number of segments the sagging chain line is split into.
-const CHAIN_SEGMENTS: usize = 10;
-/// How far the chain line sags at its middle, as a fraction of its length.
-const CHAIN_SAG: f64 = 0.09;
-/// Radius of the outer ground chain loop, in blocks.
-const RING_RADIUS: f64 = 2.6;
-/// Radius of the inner ground chain loop, in blocks.
-const RING_INNER_RADIUS: f64 = 1.5;
-/// Number of links drawn around each ground loop.
-const RING_LINKS: usize = 32;
-/// Fraction of each link slot that is drawn; the rest is the gap.
-const RING_FILL: f64 = 0.72;
-/// Height above the player's feet for the ground loop, in blocks.
-const RING_LIFT: f64 = 0.04;
+/// 0xAARRGGBB colours.
+const COLOR_CHAIN: u32 = 0xFF2A_2140;
+const COLOR_SEAL: u32 = 0xFFB0_7CFF;
+const COLOR_SEAL_DIM: u32 = 0xFF7E_57C2;
+const COLOR_GLYPH: u32 = 0xFFF3_EAFF;
+const COLOR_ORB: u32 = 0xFFFF_FFFF;
+const COLOR_PETAL: u32 = 0xFFE2_3B57;
+const COLOR_SPLASH: u32 = 0xFFFF_FFFF;
+
+/// Ticks the vertical seal shows above the head before the ground seal appears.
+const SUMMON_TICKS: i64 = 8;
+/// Ticks the red petal burst lasts.
+const PETAL_TICKS: i64 = 7;
+/// Ticks the white splash ring lasts.
+const SPLASH_TICKS: i64 = 9;
+/// Radius of the upright seal above the head, in blocks.
+const HEAD_SEAL_RADIUS: f64 = 0.55;
+/// Height above the eyes where the upright seal sits, in blocks.
+const HEAD_SEAL_LIFT: f64 = 1.05;
+/// Radius of the ground seal, in blocks.
+const GROUND_SEAL_RADIUS: f64 = 1.15;
+/// Height above the ground for the flat seal, in blocks.
+const GROUND_SEAL_LIFT: f64 = 0.04;
+/// Random behind-the-player ground circle: distance range, in blocks.
+const BEHIND_MIN_DIST: f64 = 2.2;
+const BEHIND_MAX_DIST: f64 = 3.8;
+/// Random behind-the-player ground circle: spread each side of straight behind.
+const BEHIND_SPREAD: f64 = 75.0;
+/// How fast the ground seal spins, radians per tick.
+const SEAL_SPIN: f64 = 0.035;
+/// Number of red petals in the cast burst.
+const PETALS: usize = 14;
 /// Ticks the slash crescent stays up.
 const SLASH_TICKS: i64 = 7;
 /// Half-angle the slash crescent sweeps, in degrees.
@@ -83,6 +102,10 @@ struct Pull {
 struct ClientFx {
     target: EntityRef,
     start_time: Option<i64>,
+    origin: Option<[f64; 3]>,
+    spot: Option<[f64; 3]>,
+    phase: f64,
+    seed: u64,
 }
 
 struct State {
@@ -183,23 +206,210 @@ fn client_chain_target(host: &dyn Host, me: EntityRef, eye: [f64; 3], look: [f64
     best.map(|(entity, _)| entity)
 }
 
-/// Push one loop of chain links on the ground as short line segments.
-fn push_ring(lines: &mut Vec<WorldLine>, feet: [f64; 3], radius: f64, phase: f64) {
-    let step = TAU / RING_LINKS as f64;
-    for i in 0..RING_LINKS {
-        let a0 = i as f64 * step + phase;
-        let a1 = a0 + step * RING_FILL;
-        let p0 = [
-            feet[0] + radius * a0.cos(),
-            feet[1] + RING_LIFT,
-            feet[2] + radius * a0.sin(),
+// --- deterministic per-cast randomness (no rng in the vocab) ---
+
+fn mix(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn frac(x: u64) -> f64 {
+    (x >> 11) as f64 / (1u64 << 53) as f64
+}
+
+// --- geometry helpers ---
+
+fn with_alpha(color: u32, alpha: f64) -> u32 {
+    let a = ((((color >> 24) & 0xFF) as f64) * alpha.clamp(0.0, 1.0)).round() as u32;
+    (a.min(255) << 24) | (color & 0x00FF_FFFF)
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize(v: [f64; 3]) -> [f64; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len < 1e-9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [v[0] / len, v[1] / len, v[2] / len]
+    }
+}
+
+fn plane_point(center: [f64; 3], u: [f64; 3], v: [f64; 3], r: f64, a: f64) -> [f64; 3] {
+    let (s, c) = a.sin_cos();
+    [
+        center[0] + (u[0] * c + v[0] * s) * r,
+        center[1] + (u[1] * c + v[1] * s) * r,
+        center[2] + (u[2] * c + v[2] * s) * r,
+    ]
+}
+
+fn push_ring(
+    lines: &mut Vec<WorldLine>,
+    center: [f64; 3],
+    u: [f64; 3],
+    v: [f64; 3],
+    radius: f64,
+    segs: usize,
+    color: u32,
+    width: f32,
+) {
+    let mut prev = plane_point(center, u, v, radius, 0.0);
+    for i in 1..=segs {
+        let p = plane_point(center, u, v, radius, TAU * i as f64 / segs as f64);
+        lines.push(WorldLine::new(prev, p, color, width, WorldDepth::Tested));
+        prev = p;
+    }
+}
+
+/// The purple seal: glowing rings, a white orb, eight branching white glyphs and
+/// a ring of short ticks between the two outer rings. `u` and `v` span the plane.
+fn push_seal(
+    lines: &mut Vec<WorldLine>,
+    center: [f64; 3],
+    u: [f64; 3],
+    v: [f64; 3],
+    radius: f64,
+    rot: f64,
+    alpha: f64,
+) {
+    push_ring(lines, center, u, v, radius, 30, with_alpha(COLOR_SEAL, alpha), 3.0);
+    push_ring(lines, center, u, v, radius * 0.86, 28, with_alpha(COLOR_SEAL_DIM, alpha), 2.0);
+    push_ring(lines, center, u, v, radius * 0.30, 22, with_alpha(COLOR_SEAL, alpha), 2.5);
+    // Bright centre orb built from tight white rings.
+    push_ring(lines, center, u, v, radius * 0.16, 14, with_alpha(COLOR_ORB, alpha), 3.2);
+    push_ring(lines, center, u, v, radius * 0.10, 12, with_alpha(COLOR_ORB, alpha), 3.2);
+    push_ring(lines, center, u, v, radius * 0.045, 10, with_alpha(COLOR_ORB, alpha), 3.2);
+    // Rosette: eight radial spines with two pairs of branches each.
+    let glyphs = 8usize;
+    for k in 0..glyphs {
+        let base = rot + TAU * k as f64 / glyphs as f64;
+        let p0 = plane_point(center, u, v, radius * 0.34, base);
+        let p1 = plane_point(center, u, v, radius * 0.78, base);
+        lines.push(WorldLine::new(p0, p1, with_alpha(COLOR_GLYPH, alpha), 2.0, WorldDepth::Tested));
+        for &(rr, off) in &[(0.50_f64, 0.22_f64), (0.64, 0.18)] {
+            let q0 = plane_point(center, u, v, radius * rr, base);
+            let q1 = plane_point(center, u, v, radius * (rr + 0.14), base + off);
+            let q2 = plane_point(center, u, v, radius * (rr + 0.14), base - off);
+            lines.push(WorldLine::new(q0, q1, with_alpha(COLOR_GLYPH, alpha), 1.8, WorldDepth::Tested));
+            lines.push(WorldLine::new(q0, q2, with_alpha(COLOR_GLYPH, alpha), 1.8, WorldDepth::Tested));
+        }
+    }
+    // Short ticks between the two outer rings.
+    for k in 0..16 {
+        let ang = rot - TAU * k as f64 / 16.0;
+        let p0 = plane_point(center, u, v, radius * 0.90, ang);
+        let p1 = plane_point(center, u, v, radius * 0.965, ang);
+        lines.push(WorldLine::new(p0, p1, with_alpha(COLOR_SEAL, alpha), 1.5, WorldDepth::Tested));
+    }
+}
+
+/// Red petal quads thrown out from the head point when the cast fires.
+fn push_petals(
+    quads: &mut Vec<WorldQuad>,
+    head: [f64; 3],
+    left: [f64; 3],
+    up: [f64; 3],
+    age: i64,
+    seed: u64,
+) {
+    let t = age as f64;
+    let life = PETAL_TICKS as f64;
+    let fade = (1.0 - t / life).clamp(0.0, 1.0);
+    if fade <= 0.0 {
+        return;
+    }
+    for k in 0..PETALS {
+        let kseed = mix(seed ^ (k as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let yaw = frac(kseed) * TAU;
+        let elev = frac(mix(kseed ^ 0xAA11)) * 0.85 + 0.05;
+        let horiz = (1.0 - elev * elev).max(0.0).sqrt();
+        let dir = [yaw.cos() * horiz, elev, yaw.sin() * horiz];
+        let speed = 0.10 + frac(mix(kseed ^ 0xBB22)) * 0.22;
+        let drift = 0.0035 * t * t;
+        let p = [
+            head[0] + dir[0] * speed * t,
+            head[1] + dir[1] * speed * t - drift,
+            head[2] + dir[2] * speed * t,
         ];
-        let p1 = [
-            feet[0] + radius * a1.cos(),
-            feet[1] + RING_LIFT,
-            feet[2] + radius * a1.sin(),
+        let size = 0.085 * (1.0 - 0.45 * t / life);
+        let spin = frac(mix(kseed ^ 0xCC33)) * TAU + t * 0.55;
+        let (s, c) = spin.sin_cos();
+        let e1 = [
+            left[0] * c + up[0] * s,
+            left[1] * c + up[1] * s,
+            left[2] * c + up[2] * s,
         ];
-        lines.push(WorldLine::new(p0, p1, CHAIN_COLOR, CHAIN_WIDTH, WorldDepth::Tested));
+        let e2 = [
+            -left[0] * s + up[0] * c,
+            -left[1] * s + up[1] * c,
+            -left[2] * s + up[2] * c,
+        ];
+        let w = size * 0.55;
+        let l = size * 1.45;
+        let tl = [p[0] - e1[0] * w + e2[0] * l, p[1] - e1[1] * w + e2[1] * l, p[2] - e1[2] * w + e2[2] * l];
+        let bl = [p[0] - e1[0] * w - e2[0] * l, p[1] - e1[1] * w - e2[1] * l, p[2] - e1[2] * w - e2[2] * l];
+        let br = [p[0] + e1[0] * w - e2[0] * l, p[1] + e1[1] * w - e2[1] * l, p[2] + e1[2] * w - e2[2] * l];
+        let tr = [p[0] + e1[0] * w + e2[0] * l, p[1] + e1[1] * w + e2[1] * l, p[2] + e1[2] * w + e2[2] * l];
+        quads.push(WorldQuad::new(
+            [tl, bl, br, tr],
+            with_alpha(COLOR_PETAL, fade),
+            WorldDepth::Tested,
+        ));
+    }
+}
+
+/// A chain drawn as interlocking elliptical links in alternating planes.
+fn push_chain(lines: &mut Vec<WorldLine>, from: [f64; 3], to: [f64; 3], color: u32, width: f32) {
+    let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if dist < 0.05 {
+        return;
+    }
+    let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
+    let helper = if dir[1].abs() > 0.92 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let side = normalize(cross(dir, helper));
+    let up = normalize(cross(side, dir));
+    let links = ((dist / 0.26).ceil() as usize).clamp(3, 36);
+    let step = dist / links as f64;
+    let half_len = step * 0.72;
+    let half_wid = (step * 0.36).min(0.13);
+    let segs = 8usize;
+    for i in 0..links {
+        let along = dist * (i as f64 + 0.5) / links as f64;
+        let center = [
+            from[0] + dir[0] * along,
+            from[1] + dir[1] * along,
+            from[2] + dir[2] * along,
+        ];
+        let perp = if i % 2 == 0 { side } else { up };
+        let mut prev = [
+            center[0] + dir[0] * half_len,
+            center[1] + dir[1] * half_len,
+            center[2] + dir[2] * half_len,
+        ];
+        for k in 1..=segs {
+            let (s, c) = (TAU * k as f64 / segs as f64).sin_cos();
+            let p = [
+                center[0] + dir[0] * half_len * c + perp[0] * half_wid * s,
+                center[1] + dir[1] * half_len * c + perp[1] * half_wid * s,
+                center[2] + dir[2] * half_len * c + perp[2] * half_wid * s,
+            ];
+            lines.push(WorldLine::new(prev, p, color, width, WorldDepth::Tested));
+            prev = p;
+        }
     }
 }
 
@@ -277,6 +487,10 @@ impl Hooks for Mod {
                 lock().fx = Some(ClientFx {
                     target,
                     start_time: None,
+                    origin: None,
+                    spot: None,
+                    phase: 0.0,
+                    seed: 0,
                 });
                 Flow::Continue
             }
@@ -349,25 +563,60 @@ impl Hooks for Mod {
         let _ = target.sync_velocity(server);
     }
 
-    /// Each client frame: draw the chain line, the ground chain loops and the slash crescent.
+    /// Each client frame: draw the summoning seal, the petal burst, the ground
+    /// seal, the chain links and the slash crescent.
     fn submit_custom_geometry(&self, host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) {
         let h: &dyn Host = host;
         let view = event.view;
         let game_time = view.game_time;
-        let (target, age) = {
+        let Some(owner) = host.camera_entity() else {
+            return;
+        };
+        let (Some(eye), Some(feet), Some(rot)) =
+            (owner.eye_position(h), owner.position(h), owner.rotation(h))
+        else {
+            return;
+        };
+        let look = look_vector(&rot);
+
+        let (target, age, spot, phase, seed) = {
             let mut state = lock();
             let Some(fx) = state.fx.as_mut() else {
                 return;
             };
             let start = *fx.start_time.get_or_insert(game_time);
-            let age = game_time - start;
-            let target = fx.target;
-            if age < 0 || age > CHAIN_HOLD_TICKS as i64 {
-                state.fx = None;
-                return;
+            if fx.spot.is_none() || fx.origin.is_none() {
+                let seed = mix(
+                    (start as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        ^ eye[0].to_bits().rotate_left(17)
+                        ^ eye[2].to_bits().rotate_left(41),
+                );
+                let (fx_dir, fz_dir) = {
+                    let hl = (look[0] * look[0] + look[2] * look[2]).sqrt();
+                    if hl > 1e-4 {
+                        (look[0] / hl, look[2] / hl)
+                    } else {
+                        (0.0, 1.0)
+                    }
+                };
+                let (bx, bz) = (-fx_dir, -fz_dir);
+                let spread = (frac(mix(seed ^ 0x1111)) - 0.5) * 2.0 * BEHIND_SPREAD.to_radians();
+                let (sa, ca) = spread.sin_cos();
+                let (dx, dz) = (bx * ca - bz * sa, bx * sa + bz * ca);
+                let dist = BEHIND_MIN_DIST
+                    + frac(mix(seed ^ 0x2222)) * (BEHIND_MAX_DIST - BEHIND_MIN_DIST);
+                fx.seed = seed;
+                fx.origin = Some(eye);
+                fx.phase = frac(mix(seed ^ 0x3333)) * TAU;
+                fx.spot = Some([feet[0] + dx * dist, feet[1], feet[2] + dz * dist]);
             }
-            (target, age)
+            let age = game_time - start;
+            (fx.target, age, fx.spot.unwrap_or(feet), fx.phase, fx.seed)
         };
+        if age < 0 || age > CHAIN_HOLD_TICKS as i64 {
+            lock().fx = None;
+            return;
+        }
         if target.is_alive(h) != Some(true) {
             lock().fx = None;
             return;
@@ -376,80 +625,131 @@ impl Hooks for Mod {
             lock().fx = None;
             return;
         };
-        let Some(owner) = host.camera_entity() else {
-            return;
-        };
-        let (Some(eye), Some(feet)) = (owner.eye_position(h), owner.position(h)) else {
-            return;
-        };
-        let fwd = view.camera_forward();
-        let fwd = [fwd[0] as f64, fwd[1] as f64, fwd[2] as f64];
-        let mut lines: Vec<WorldLine> = Vec::with_capacity(CHAIN_SEGMENTS + RING_LINKS * 2);
-        // Chain line from the hand to the mob's chest, sagging in the middle.
-        let hand = [
-            eye[0] + fwd[0] * 0.45,
-            eye[1] + fwd[1] * 0.45 - 0.25,
-            eye[2] + fwd[2] * 0.45,
-        ];
-        let end = [target_pos[0], target_pos[1] + 1.0, target_pos[2]];
-        let dx = end[0] - hand[0];
-        let dy = end[1] - hand[1];
-        let dz = end[2] - hand[2];
-        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-        let sag = dist * CHAIN_SAG;
-        let mut prev = hand;
-        for i in 1..=CHAIN_SEGMENTS {
-            let t = i as f64 / CHAIN_SEGMENTS as f64;
-            let p = [
-                hand[0] + dx * t,
-                hand[1] + dy * t - sag * 4.0 * t * (1.0 - t),
-                hand[2] + dz * t,
-            ];
-            lines.push(WorldLine::new(prev, p, CHAIN_COLOR, CHAIN_WIDTH, WorldDepth::Tested));
-            prev = p;
-        }
-        // Two loops of chain links on the ground under the player.
-        push_ring(&mut lines, feet, RING_RADIUS, 0.0);
-        push_ring(&mut lines, feet, RING_INNER_RADIUS, FRAC_PI_2);
-        let _ = event.draw.lines(&lines);
-        // White slash crescent sweeping out ahead of the player as the chain fires.
-        if age < SLASH_TICKS {
-            let fade = 1.0 - age as f64 / SLASH_TICKS as f64;
-            let alpha = (fade * 210.0).clamp(0.0, 255.0) as u32;
-            let color = (alpha << 24) | SLASH_RGB;
-            let hlen = (fwd[0] * fwd[0] + fwd[2] * fwd[2]).sqrt();
-            if hlen > 1e-4 {
-                let fx = fwd[0] / hlen;
-                let fz = fwd[2] / hlen;
-                let (rx, rz) = (-fz, fx);
-                let base = [eye[0], eye[1] - 0.35, eye[2]];
-                let half = SLASH_HALF_ANGLE.to_radians();
-                let mut quads: Vec<WorldQuad> = Vec::with_capacity(SLASH_PIECES);
-                for i in 0..SLASH_PIECES {
-                    let t0 = i as f64 / SLASH_PIECES as f64;
-                    let t1 = (i + 1) as f64 / SLASH_PIECES as f64;
-                    let a0 = -half + 2.0 * half * t0;
-                    let a1 = -half + 2.0 * half * t1;
-                    let s0 = (PI * t0).sin();
-                    let s1 = (PI * t1).sin();
-                    let o0 = SLASH_INNER + SLASH_BULGE * s0;
-                    let o1 = SLASH_INNER + SLASH_BULGE * s1;
-                    let i0 = o0 - SLASH_THICKNESS * s0;
-                    let i1 = o1 - SLASH_THICKNESS * s1;
-                    let d0 = [fx * a0.cos() + rx * a0.sin(), fz * a0.cos() + rz * a0.sin()];
-                    let d1 = [fx * a1.cos() + rx * a1.sin(), fz * a1.cos() + rz * a1.sin()];
-                    let p_in0 = [base[0] + d0[0] * i0, base[1], base[2] + d0[1] * i0];
-                    let p_out0 = [base[0] + d0[0] * o0, base[1], base[2] + d0[1] * o0];
-                    let p_out1 = [base[0] + d1[0] * o1, base[1], base[2] + d1[1] * o1];
-                    let p_in1 = [base[0] + d1[0] * i1, base[1], base[2] + d1[1] * i1];
-                    quads.push(WorldQuad::new(
-                        [p_in0, p_out0, p_out1, p_in1],
-                        color,
-                        WorldDepth::Tested,
-                    ));
-                }
-                let _ = event.draw.quads(&quads);
+        {
+            let dx = target_pos[0] - eye[0];
+            let dy = target_pos[1] - eye[1];
+            let dz = target_pos[2] - eye[2];
+            if (dx * dx + dy * dy + dz * dz).sqrt() <= CHAIN_STOP_DISTANCE {
+                lock().fx = None;
+                return;
             }
+        }
+
+        let mut lines: Vec<WorldLine> = Vec::with_capacity(640);
+        let mut quads: Vec<WorldQuad> = Vec::with_capacity(32);
+
+        // Horizontal forward from the player's rotation, for the upright seal plane.
+        let hl = (look[0] * look[0] + look[2] * look[2]).sqrt();
+        let (fwd_x, fwd_z) = if hl > 1e-4 {
+            (look[0] / hl, look[2] / hl)
+        } else {
+            (0.0, 1.0)
+        };
+        let u_head = [fwd_z, 0.0, -fwd_x];
+        let v_head = [0.0, 1.0, 0.0];
+        let head = [eye[0], eye[1] + HEAD_SEAL_LIFT, eye[2]];
+
+        // 1. Upright seal above the head, fading in and growing.
+        if age < SUMMON_TICKS {
+            let fade_in = ((age as f64 + 1.0) / 2.0).min(1.0);
+            let fade_out = ((SUMMON_TICKS - age) as f64 / 3.0).min(1.0);
+            let alpha = (fade_in * fade_out).clamp(0.0, 1.0);
+            let grow = ((age as f64 + 1.0) / 4.0).min(1.0);
+            let radius = HEAD_SEAL_RADIUS * (0.55 + 0.45 * grow);
+            if alpha > 0.02 {
+                push_seal(&mut lines, head, u_head, v_head, radius, phase + age as f64 * 0.22, alpha);
+            }
+        }
+        // 2. Red petal burst out of the head point.
+        if age <= PETAL_TICKS {
+            let cl = view.camera_left();
+            let cu = view.camera_up();
+            let left = [cl[0] as f64, cl[1] as f64, cl[2] as f64];
+            let up = [cu[0] as f64, cu[1] as f64, cu[2] as f64];
+            push_petals(&mut quads, head, left, up, age, seed);
+        }
+        // 3. White splash ring and spikes at the head point.
+        if age >= 1 && age <= SPLASH_TICKS {
+            let t = (age - 1) as f64 / (SPLASH_TICKS - 1) as f64;
+            let alpha = (1.0 - t).clamp(0.0, 1.0);
+            let r = 0.15 + 0.95 * t;
+            push_ring(&mut lines, head, u_head, v_head, r, 22, with_alpha(COLOR_SPLASH, alpha), 2.5);
+            for k in 0..10 {
+                let ang = phase + TAU * k as f64 / 10.0;
+                let p0 = plane_point(head, u_head, v_head, r * 0.75, ang);
+                let p1 = plane_point(head, u_head, v_head, r * 1.3, ang);
+                lines.push(WorldLine::new(p0, p1, with_alpha(COLOR_SPLASH, alpha), 2.0, WorldDepth::Tested));
+            }
+        }
+        // 4. Ground seal at the random spot behind the player, and the chain from it.
+        if age >= SUMMON_TICKS {
+            let ground = [spot[0], spot[1] + GROUND_SEAL_LIFT, spot[2]];
+            let alpha = (((age - SUMMON_TICKS) as f64 + 1.0) / 3.0).min(1.0);
+            push_seal(
+                &mut lines,
+                ground,
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                GROUND_SEAL_RADIUS,
+                phase + age as f64 * SEAL_SPIN,
+                alpha,
+            );
+            push_chain(
+                &mut lines,
+                [ground[0], ground[1] + 0.05, ground[2]],
+                [target_pos[0], target_pos[1] + 1.0, target_pos[2]],
+                COLOR_CHAIN,
+                2.6,
+            );
+        }
+        // 5. White slash crescent sweeping out ahead of the player as the chain fires.
+        if age >= SUMMON_TICKS {
+            let slash_age = age - SUMMON_TICKS;
+            if slash_age < SLASH_TICKS {
+                let cf = view.camera_forward();
+                let fwd = [cf[0] as f64, cf[1] as f64, cf[2] as f64];
+                let fade = 1.0 - slash_age as f64 / SLASH_TICKS as f64;
+                let alpha = (fade * 210.0).clamp(0.0, 255.0) as u32;
+                let color = (alpha << 24) | SLASH_RGB;
+                let hlen = (fwd[0] * fwd[0] + fwd[2] * fwd[2]).sqrt();
+                if hlen > 1e-4 {
+                    let sx = fwd[0] / hlen;
+                    let sz = fwd[2] / hlen;
+                    let (rx, rz) = (-sz, sx);
+                    let base = [eye[0], eye[1] - 0.35, eye[2]];
+                    let half = SLASH_HALF_ANGLE.to_radians();
+                    for i in 0..SLASH_PIECES {
+                        let t0 = i as f64 / SLASH_PIECES as f64;
+                        let t1 = (i + 1) as f64 / SLASH_PIECES as f64;
+                        let a0 = -half + 2.0 * half * t0;
+                        let a1 = -half + 2.0 * half * t1;
+                        let s0 = (PI * t0).sin();
+                        let s1 = (PI * t1).sin();
+                        let o0 = SLASH_INNER + SLASH_BULGE * s0;
+                        let o1 = SLASH_INNER + SLASH_BULGE * s1;
+                        let i0 = o0 - SLASH_THICKNESS * s0;
+                        let i1 = o1 - SLASH_THICKNESS * s1;
+                        let d0 = [sx * a0.cos() + rx * a0.sin(), sz * a0.cos() + rz * a0.sin()];
+                        let d1 = [sx * a1.cos() + rx * a1.sin(), sz * a1.cos() + rz * a1.sin()];
+                        let p_in0 = [base[0] + d0[0] * i0, base[1], base[2] + d0[1] * i0];
+                        let p_out0 = [base[0] + d0[0] * o0, base[1], base[2] + d0[1] * o0];
+                        let p_out1 = [base[0] + d1[0] * o1, base[1], base[2] + d1[1] * o1];
+                        let p_in1 = [base[0] + d1[0] * i1, base[1], base[2] + d1[1] * i1];
+                        quads.push(WorldQuad::new(
+                            [p_in0, p_out0, p_out1, p_in1],
+                            color,
+                            WorldDepth::Tested,
+                        ));
+                    }
+                }
+            }
+        }
+
+        if !lines.is_empty() {
+            let _ = event.draw.lines(&lines);
+        }
+        if !quads.is_empty() {
+            let _ = event.draw.quads(&quads);
         }
     }
 }
