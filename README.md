@@ -21,16 +21,15 @@ Draft port of the scythe to Sunrise native format. Compiles against SDK 814d486 
 - Drawn as engine world geometry (`WorldLine` / `WorldQuad`, unlit, depth tested), not vanilla particles, so a launcher's low-performance particle setting does not cull them.
 - The seal is drawn layer by layer to match the reference art: a jagged cracked outer band of purple/white fragments with inward cracks and outward violet wisps, concentric purple rings (0.98x, 0.80x, 0.32x), a ring of 24 small white rune zigzags, a rosette of eight branching white glyphs, a solid white orb quad with a tight white ring and a soft lavender halo ring.
 - The seal is alive while open: the outer band breathes, the wisps flicker, the two haze rings pulse in radius and opacity, and the orb bloom pulses.
-- On right-click the client picks the same cone target and runs the effect from its own `game_time`:
-  - ticks 0-8: the purple magic seal fades in above the player's head in a vertical plane, growing to full size;
-  - ticks 0-7: 14 red petal quads burst out of the head point and fall;
-  - ticks 1-9: a white splash ring with spikes expands at the head point;
-  - from tick 8: the seal opens as a vertical portal floating behind the player's back (0.55 blocks back, centred 1.15 blocks above the feet, radius 0.95), growing in over 4 ticks and spinning slowly;
-  - from tick 8: the chain runs from the portal to the mob's chest as interlocking elliptical links in alternating planes (one link per 0.26 blocks);
-  - ticks 8-15: a white slash crescent sweeps out ahead of the player's look, fading.
-- When the chain ends (mob dies, reaches the 1.5-block stop distance, or the 40-tick hold runs out), the last 8 ticks close the portal: it shrinks to about a quarter size and fades to zero, while the chain retracts into the portal. The portal closes 8 ticks before the server pull ends so the chain is inside it when the hold expires.
-- The same seal code drives the upright head seal and the back portal, so both get the same layers.
-- Per-cast randomness is seeded from the start tick and the player's position; there is no rng in the vocab.
+- There is one circle per cast. On right-click the client picks the same cone target and fixes the summon spot once, directly behind the player's back (0.40 blocks back, centre 1.15 blocks above the feet, upright vertical plane, radius 0.95). The circle stays in that summon place; it does not follow the player when they move or turn.
+  - ticks 0-3: the circle grows and fades in at the summon spot;
+  - ticks 0-7: 14 red petal quads burst out of the circle;
+  - ticks 1-9: a white splash ring with spikes expands around the circle;
+  - ticks 8-13: the chain shoots out of the circle to the mob's chest as interlocking elliptical links (one link per 0.26 blocks); while it is still flying it bows sideways along a quadratic curve (up to 0.55 blocks), and once attached it goes straight;
+  - ticks 8-15: a white slash crescent sweeps out ahead of the player's look, fading;
+  - while the mob is pulled the chain stays straight from the circle to the mob;
+  - when the chain ends (mob dies, reaches the 1.5-block stop distance, or the 40-tick hold runs out), the last 8 ticks close the circle: it shrinks to about a quarter size and fades to zero, while the chain retracts into the circle. It closes 8 ticks before the server pull ends so the chain is inside it when the hold expires.
+- The circle's spin is the only motion: `SEAL_SPIN` radians per tick, plus `phase` per-cast offset seeded from the start tick and the player's position (no rng in the vocab).
 - Not yet verified in game.
 
 ## Sounds
