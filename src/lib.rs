@@ -10,16 +10,18 @@
 //! quads submitted from `submit_custom_geometry`), not vanilla particles, so
 //! a launcher's low-performance particle setting does not cull them:
 //!
-//! * a purple magic seal (jagged cracked outer band with outward wisps and a
+//! * the purple magic seal (jagged cracked outer band with outward wisps and a
 //!   smoky haze, rune ring, glowing rings, white branching glyphs, white orb
-//!   with a lavender bloom) materializes upright above the player's head
-//!   while the cast bursts into red petal quads and a white splash,
-//! * the seal then opens as a vertical portal floating behind the player's
-//!   back, its haze pulsing while the chain is live,
-//! * the chain runs from that portal to the mob as interlocking links,
+//!   with a lavender bloom) is summoned in place directly behind the player's
+//!   back as one upright vertical circle, at the fixed spot where the player
+//!   cast; it stays in its summon place and does not follow the player,
+//! * red petal quads burst out of that circle and a white splash ring expands
+//!   around it as it materializes, and its haze pulses while it is open,
+//! * the chain shoots out of the circle toward the mob with a slight bow while
+//!   it finds the target, straightens once it attaches, and retracts into the
+//!   circle while the mob is pulled,
 //! * a white slash crescent sweeps out ahead of the player as the chain fires,
-//! * when the chain ends the portal shrinks and fades while the chain retracts
-//!   back into it.
+//! * when the chain ends the circle shrinks and fades away.
 
 use std::f64::consts::{PI, TAU};
 use std::ops::ControlFlow;
@@ -57,26 +59,26 @@ const COLOR_ORB: u32 = 0xFFFF_FFFF;
 const COLOR_PETAL: u32 = 0xFFE2_3B57;
 const COLOR_SPLASH: u32 = 0xFFFF_FFFF;
 
-/// Ticks the vertical seal shows above the head before the back portal opens.
+/// Ticks the seal takes to materialize before the chain fires.
 const SUMMON_TICKS: i64 = 8;
 /// Ticks the red petal burst lasts.
 const PETAL_TICKS: i64 = 7;
 /// Ticks the white splash ring lasts.
 const SPLASH_TICKS: i64 = 9;
-/// Radius of the upright seal above the head, in blocks.
-const HEAD_SEAL_RADIUS: f64 = 0.55;
-/// Height above the eyes where the upright seal sits, in blocks.
-const HEAD_SEAL_LIFT: f64 = 1.05;
-/// Radius of the portal seal floating behind the player's back, in blocks.
+/// Radius of the summoned circle floating behind the player's back, in blocks.
 const BACK_SEAL_RADIUS: f64 = 0.95;
-/// Height above the feet where the back portal sits, in blocks.
+/// Height above the feet where the circle's centre sits, in blocks.
 const BACK_SEAL_LIFT: f64 = 1.15;
-/// Distance behind the player where the back portal floats, in blocks.
-const BACK_SEAL_OFFSET: f64 = 0.55;
-/// How fast the portal spins, radians per tick.
+/// Distance behind the player where the circle sits, in blocks.
+const BACK_SEAL_OFFSET: f64 = 0.40;
+/// How fast the circle spins, radians per tick.
 const SEAL_SPIN: f64 = 0.035;
-/// Ticks the portal takes to close (shrink, fade, chain retract) at the end.
+/// Ticks the circle takes to close (shrink, fade, chain retract) at the end.
 const CLOSE_TICKS: i64 = 8;
+/// Ticks the chain takes to shoot out from the circle to the mob.
+const CHAIN_EXTEND_TICKS: i64 = 5;
+/// Most sideways bow of the chain while it is still flying toward the mob, in blocks.
+const CHAIN_CURVE: f64 = 0.55;
 /// Number of red petals in the cast burst.
 const PETALS: usize = 14;
 /// Ticks the slash crescent stays up.
@@ -100,11 +102,20 @@ struct Pull {
     ticks_left: i32,
 }
 
+/// Where the circle was summoned: a fixed spot in the world directly behind
+/// the player's back, with the two axes spanning its upright plane.
+#[derive(Clone, Copy)]
+struct PortalSpot {
+    center: [f64; 3],
+    u: [f64; 3],
+    v: [f64; 3],
+}
+
 /// The client's copy of the chain effect, started by its own right-click.
 struct ClientFx {
     target: EntityRef,
     start_time: Option<i64>,
-    origin: Option<[f64; 3]>,
+    portal: Option<PortalSpot>,
     close_time: Option<i64>,
     last_target: Option<[f64; 3]>,
     phase: f64,
@@ -454,7 +465,7 @@ fn push_seal(
     push_ring(lines, center, u, v, radius * 0.22, 18, with_alpha(COLOR_SEAL, alpha * 0.5), 4.5);
 }
 
-/// Red petal quads thrown out from the head point when the cast fires.
+/// Red petal quads thrown out from the summoned circle centre when the cast fires.
 fn push_petals(
     quads: &mut Vec<WorldQuad>,
     head: [f64; 3],
@@ -510,7 +521,16 @@ fn push_petals(
 }
 
 /// A chain drawn as interlocking elliptical links in alternating planes.
-fn push_chain(lines: &mut Vec<WorldLine>, from: [f64; 3], to: [f64; 3], color: u32, width: f32) {
+/// `sag` bows the chain sideways along a quadratic Bezier while it is still
+/// flying toward the target; at 0 the chain is a straight line.
+fn push_chain(
+    lines: &mut Vec<WorldLine>,
+    from: [f64; 3],
+    to: [f64; 3],
+    sag: f64,
+    color: u32,
+    width: f32,
+) {
     let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
     let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
     if dist < 0.05 {
@@ -523,34 +543,56 @@ fn push_chain(lines: &mut Vec<WorldLine>, from: [f64; 3], to: [f64; 3], color: u
         [0.0, 1.0, 0.0]
     };
     let side = normalize(cross(dir, helper));
-    let up = normalize(cross(side, dir));
+    let mid = [
+        (from[0] + to[0]) * 0.5,
+        (from[1] + to[1]) * 0.5,
+        (from[2] + to[2]) * 0.5,
+    ];
+    let ctrl = [
+        mid[0] + side[0] * sag,
+        mid[1] + side[1] * sag,
+        mid[2] + side[2] * sag,
+    ];
     let links = ((dist / 0.26).ceil() as usize).clamp(3, 36);
     let step = dist / links as f64;
     let half_len = step * 0.72;
     let half_wid = (step * 0.36).min(0.13);
     let segs = 8usize;
     for i in 0..links {
-        let along = dist * (i as f64 + 0.5) / links as f64;
-        let center = [
-            from[0] + dir[0] * along,
-            from[1] + dir[1] * along,
-            from[2] + dir[2] * along,
+        let t = (i as f64 + 0.5) / links as f64;
+        let w = 1.0 - t;
+        let p = [
+            w * w * from[0] + 2.0 * w * t * ctrl[0] + t * t * to[0],
+            w * w * from[1] + 2.0 * w * t * ctrl[1] + t * t * to[1],
+            w * w * from[2] + 2.0 * w * t * ctrl[2] + t * t * to[2],
         ];
-        let perp = if i % 2 == 0 { side } else { up };
+        let tangent = normalize([
+            2.0 * w * (ctrl[0] - from[0]) + 2.0 * t * (to[0] - ctrl[0]),
+            2.0 * w * (ctrl[1] - from[1]) + 2.0 * t * (to[1] - ctrl[1]),
+            2.0 * w * (ctrl[2] - from[2]) + 2.0 * t * (to[2] - ctrl[2]),
+        ]);
+        let helper2 = if tangent[1].abs() > 0.92 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let tside = normalize(cross(tangent, helper2));
+        let tup = normalize(cross(tside, tangent));
+        let perp = if i % 2 == 0 { tside } else { tup };
         let mut prev = [
-            center[0] + dir[0] * half_len,
-            center[1] + dir[1] * half_len,
-            center[2] + dir[2] * half_len,
+            p[0] + tangent[0] * half_len,
+            p[1] + tangent[1] * half_len,
+            p[2] + tangent[2] * half_len,
         ];
         for k in 1..=segs {
             let (s, c) = (TAU * k as f64 / segs as f64).sin_cos();
-            let p = [
-                center[0] + dir[0] * half_len * c + perp[0] * half_wid * s,
-                center[1] + dir[1] * half_len * c + perp[1] * half_wid * s,
-                center[2] + dir[2] * half_len * c + perp[2] * half_wid * s,
+            let q = [
+                p[0] + tangent[0] * half_len * c + perp[0] * half_wid * s,
+                p[1] + tangent[1] * half_len * c + perp[1] * half_wid * s,
+                p[2] + tangent[2] * half_len * c + perp[2] * half_wid * s,
             ];
-            lines.push(WorldLine::new(prev, p, color, width, WorldDepth::Tested));
-            prev = p;
+            lines.push(WorldLine::new(prev, q, color, width, WorldDepth::Tested));
+            prev = q;
         }
     }
 }
@@ -629,7 +671,7 @@ impl Hooks for Mod {
                 lock().fx = Some(ClientFx {
                     target,
                     start_time: None,
-                    origin: None,
+                    portal: None,
                     close_time: None,
                     last_target: None,
                     phase: 0.0,
@@ -706,8 +748,8 @@ impl Hooks for Mod {
         let _ = target.sync_velocity(server);
     }
 
-    /// Each client frame: draw the summoning seal, the petal burst, the portal
-    /// behind the player's back, the chain links and the slash crescent.
+    /// Each client frame: draw the summoned circle behind the player's back,
+    /// the petal burst, the splash ring, the chain and the slash crescent.
     fn submit_custom_geometry(&self, host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) {
         let h: &dyn Host = host;
         let view = event.view;
@@ -721,8 +763,14 @@ impl Hooks for Mod {
             return;
         };
         let look = look_vector(&rot);
+        let hl = (look[0] * look[0] + look[2] * look[2]).sqrt();
+        let (fwd_x, fwd_z) = if hl > 1e-4 {
+            (look[0] / hl, look[2] / hl)
+        } else {
+            (0.0, 1.0)
+        };
 
-        let (target, age, phase, seed, close_age, target_pos_opt) = {
+        let (age, phase, seed, close_age, target_pos_opt, portal) = {
             let mut state = lock();
             let Some(fx) = state.fx.as_mut() else {
                 return;
@@ -735,8 +783,20 @@ impl Hooks for Mod {
                         ^ eye[2].to_bits().rotate_left(41),
                 );
                 fx.seed = seed;
-                fx.origin = Some(eye);
                 fx.phase = frac(mix(seed ^ 0x3333)) * TAU;
+            }
+            // The summon spot is fixed once, directly behind the player's back
+            // at the moment of the cast; afterwards it never follows the player.
+            if fx.portal.is_none() {
+                fx.portal = Some(PortalSpot {
+                    center: [
+                        feet[0] - fwd_x * BACK_SEAL_OFFSET,
+                        feet[1] + BACK_SEAL_LIFT,
+                        feet[2] - fwd_z * BACK_SEAL_OFFSET,
+                    ],
+                    u: [-fwd_z, 0.0, fwd_x],
+                    v: [0.0, 1.0, 0.0],
+                });
             }
             let age = game_time - start;
             let target_pos = fx.target.position(h);
@@ -758,118 +818,90 @@ impl Hooks for Mod {
                     fx.close_time = Some(game_time);
                 }
             }
-            let target = fx.target;
             let phase = fx.phase;
             let seed = fx.seed;
             let last = fx.last_target;
+            let portal = fx.portal.unwrap();
             let close_age = fx.close_time.map(|ct| game_time - ct);
             if close_age.map_or(false, |c| c >= CLOSE_TICKS) {
                 state.fx = None;
                 return;
             }
-            (target, age, phase, seed, close_age, last)
+            (age, phase, seed, close_age, last, portal)
         };
 
         let mut lines: Vec<WorldLine> = Vec::with_capacity(640);
         let mut quads: Vec<WorldQuad> = Vec::with_capacity(32);
 
-        // Horizontal forward from the player's rotation, for the seal planes.
-        let hl = (look[0] * look[0] + look[2] * look[2]).sqrt();
-        let (fwd_x, fwd_z) = if hl > 1e-4 {
-            (look[0] / hl, look[2] / hl)
-        } else {
-            (0.0, 1.0)
-        };
-        let u_head = [fwd_z, 0.0, -fwd_x];
-        let v_head = [0.0, 1.0, 0.0];
-        let head = [eye[0], eye[1] + HEAD_SEAL_LIFT, eye[2]];
-
-        // 1. Upright seal above the head, fading in and growing.
-        if age < SUMMON_TICKS {
-            let fade_in = ((age as f64 + 1.0) / 2.0).min(1.0);
-            let fade_out = ((SUMMON_TICKS - age) as f64 / 3.0).min(1.0);
-            let alpha = (fade_in * fade_out).clamp(0.0, 1.0);
-            let grow = ((age as f64 + 1.0) / 4.0).min(1.0);
-            let radius = HEAD_SEAL_RADIUS * (0.55 + 0.45 * grow);
-            if alpha > 0.02 {
-                push_seal(
-                    &mut lines,
-                    &mut quads,
-                    head,
-                    u_head,
-                    v_head,
-                    radius,
-                    phase + age as f64 * 0.22,
-                    alpha,
-                    age as f64,
-                );
+        // 1. One upright vertical circle summoned in place directly behind the
+        //    player's back. It grows and fades in at the cast spot, stays there
+        //    while the chain is live, then shrinks and fades out at the end.
+        let open = ((age + 1) as f64 / 4.0).min(1.0);
+        let (close_scale, close_alpha, retract) = match close_age {
+            Some(c) => {
+                let t = (c as f64 / CLOSE_TICKS as f64).clamp(0.0, 1.0);
+                (1.0 - 0.85 * t, 1.0 - t, t)
             }
+            None => (1.0, 1.0, 0.0),
+        };
+        let alpha = ((open * 2.0).min(1.0) * close_alpha).clamp(0.0, 1.0);
+        let radius = BACK_SEAL_RADIUS * (0.30 + 0.70 * open) * close_scale;
+        if alpha > 0.01 && radius > 0.05 {
+            push_seal(
+                &mut lines,
+                &mut quads,
+                portal.center,
+                portal.u,
+                portal.v,
+                radius,
+                phase + age as f64 * SEAL_SPIN + close_age.unwrap_or(0) as f64 * 0.12,
+                alpha,
+                game_time as f64,
+            );
         }
-        // 2. Red petal burst out of the head point.
+        // 2. Red petal burst out of the summoned circle.
         if age <= PETAL_TICKS {
             let cl = view.camera_left();
             let cu = view.camera_up();
             let left = [cl[0] as f64, cl[1] as f64, cl[2] as f64];
             let up = [cu[0] as f64, cu[1] as f64, cu[2] as f64];
-            push_petals(&mut quads, head, left, up, age, seed);
+            push_petals(&mut quads, portal.center, left, up, age, seed);
         }
-        // 3. White splash ring and spikes at the head point.
+        // 3. White splash ring and spikes around the summoned circle.
         if age >= 1 && age <= SPLASH_TICKS {
             let t = (age - 1) as f64 / (SPLASH_TICKS - 1) as f64;
-            let alpha = (1.0 - t).clamp(0.0, 1.0);
+            let sa = (1.0 - t).clamp(0.0, 1.0);
             let r = 0.15 + 0.95 * t;
-            push_ring(&mut lines, head, u_head, v_head, r, 22, with_alpha(COLOR_SPLASH, alpha), 2.5);
+            push_ring(&mut lines, portal.center, portal.u, portal.v, r, 22, with_alpha(COLOR_SPLASH, sa), 2.5);
             for k in 0..10 {
                 let ang = phase + TAU * k as f64 / 10.0;
-                let p0 = plane_point(head, u_head, v_head, r * 0.75, ang);
-                let p1 = plane_point(head, u_head, v_head, r * 1.3, ang);
-                lines.push(WorldLine::new(p0, p1, with_alpha(COLOR_SPLASH, alpha), 2.0, WorldDepth::Tested));
+                let p0 = plane_point(portal.center, portal.u, portal.v, r * 0.75, ang);
+                let p1 = plane_point(portal.center, portal.u, portal.v, r * 1.3, ang);
+                lines.push(WorldLine::new(p0, p1, with_alpha(COLOR_SPLASH, sa), 2.0, WorldDepth::Tested));
             }
         }
-        // 4. Portal floating vertically behind the player's back, with the chain
-        //    coming out of it. Its haze pulses while it is open, and when the
-        //    chain ends the portal shrinks and fades as the chain retracts into it.
+        // 4. Chain: shoots from the circle toward the mob with a slight bow while
+        //    it finds the target, goes straight once attached, and retracts into
+        //    the circle while the mob is pulled.
         if age >= SUMMON_TICKS {
-            let back = [-fwd_x, 0.0, -fwd_z];
-            let portal_center = [
-                feet[0] + back[0] * BACK_SEAL_OFFSET,
-                feet[1] + BACK_SEAL_LIFT,
-                feet[2] + back[2] * BACK_SEAL_OFFSET,
-            ];
-            let u_back = [-fwd_z, 0.0, fwd_x];
-            let v_back = [0.0, 1.0, 0.0];
-            let open = ((age - SUMMON_TICKS + 1) as f64 / 4.0).min(1.0);
-            let (close_scale, close_alpha, retract) = match close_age {
-                Some(c) => {
-                    let t = (c as f64 / CLOSE_TICKS as f64).clamp(0.0, 1.0);
-                    (1.0 - 0.85 * t, 1.0 - t, t)
-                }
-                None => (1.0, 1.0, 0.0),
-            };
-            let alpha = ((open * 2.0).min(1.0) * close_alpha).clamp(0.0, 1.0);
-            let radius = BACK_SEAL_RADIUS * (0.30 + 0.70 * open) * close_scale;
-            if alpha > 0.01 && radius > 0.05 {
-                push_seal(
-                    &mut lines,
-                    &mut quads,
-                    portal_center,
-                    u_back,
-                    v_back,
-                    radius,
-                    phase + age as f64 * SEAL_SPIN + close_age.unwrap_or(0) as f64 * 0.12,
-                    alpha,
-                    game_time as f64,
-                );
-            }
             if let Some(tp) = target_pos_opt {
                 let chest = [tp[0], tp[1] + 1.0, tp[2]];
                 if retract < 1.0 {
-                    let chain_end = [
-                        portal_center[0] + (chest[0] - portal_center[0]) * (1.0 - retract),
-                        portal_center[1] + (chest[1] - portal_center[1]) * (1.0 - retract),
-                        portal_center[2] + (chest[2] - portal_center[2]) * (1.0 - retract),
+                    let ext = ((age - SUMMON_TICKS) as f64 / CHAIN_EXTEND_TICKS as f64).clamp(0.0, 1.0);
+                    let full = [
+                        chest[0] - portal.center[0],
+                        chest[1] - portal.center[1],
+                        chest[2] - portal.center[2],
                     ];
-                    push_chain(&mut lines, portal_center, chain_end, COLOR_CHAIN, 2.6);
+                    let full_len = (full[0] * full[0] + full[1] * full[1] + full[2] * full[2]).sqrt();
+                    let reach = (1.0 - retract) * ext;
+                    let chain_end = [
+                        portal.center[0] + full[0] * reach,
+                        portal.center[1] + full[1] * reach,
+                        portal.center[2] + full[2] * reach,
+                    ];
+                    let sag = (full_len * reach * 0.10).min(CHAIN_CURVE) * (1.0 - ext);
+                    push_chain(&mut lines, portal.center, chain_end, sag, COLOR_CHAIN, 2.6);
                 }
             }
         }
