@@ -10,9 +10,10 @@
 //! quads submitted from `submit_custom_geometry`), not vanilla particles, so
 //! a launcher's low-performance particle setting does not cull them:
 //!
-//! * a purple magic seal (glowing rings, white branching glyphs, white orb)
-//!   materializes upright above the player's head while the cast bursts into
-//!   red petal quads and a white splash,
+//! * a purple magic seal (jagged cracked outer band with outward wisps, rune
+//!   ring, glowing rings, white branching glyphs, white orb) materializes
+//!   upright above the player's head while the cast bursts into red petal
+//!   quads and a white splash,
 //! * the seal then appears flat on the ground at a random spot behind the
 //!   player and spins there,
 //! * the chain runs from that circle to the mob as interlocking links,
@@ -270,10 +271,56 @@ fn push_ring(
     }
 }
 
-/// The purple seal: glowing rings, a white orb, eight branching white glyphs and
-/// a ring of short ticks between the two outer rings. `u` and `v` span the plane.
+/// A tiny white rune zigzag at radius `r` and angle `a` in the seal plane.
+fn push_rune(
+    lines: &mut Vec<WorldLine>,
+    center: [f64; 3],
+    u: [f64; 3],
+    v: [f64; 3],
+    r: f64,
+    a: f64,
+    color: u32,
+    width: f32,
+) {
+    let p0 = plane_point(center, u, v, r, a);
+    let p1 = plane_point(center, u, v, r * 1.05, a + 0.045);
+    let p2 = plane_point(center, u, v, r, a + 0.09);
+    let p3 = plane_point(center, u, v, r * 1.05, a + 0.135);
+    lines.push(WorldLine::new(p0, p1, color, width, WorldDepth::Tested));
+    lines.push(WorldLine::new(p1, p2, color, width, WorldDepth::Tested));
+    lines.push(WorldLine::new(p2, p3, color, width, WorldDepth::Tested));
+}
+
+/// A flat quad centred on `center`, spanning `half` along `u` and `v`.
+fn push_plane_quad(
+    quads: &mut Vec<WorldQuad>,
+    center: [f64; 3],
+    u: [f64; 3],
+    v: [f64; 3],
+    half: f64,
+    color: u32,
+) {
+    let p = |su: f64, sv: f64| -> [f64; 3] {
+        [
+            center[0] + (u[0] * su + v[0] * sv) * half,
+            center[1] + (u[1] * su + v[1] * sv) * half,
+            center[2] + (u[2] * su + v[2] * sv) * half,
+        ]
+    };
+    quads.push(WorldQuad::new(
+        [p(-1.0, 1.0), p(-1.0, -1.0), p(1.0, -1.0), p(1.0, 1.0)],
+        color,
+        WorldDepth::Tested,
+    ));
+}
+
+/// The purple seal from the reference art: a jagged cracked outer band with
+/// outward wisps, concentric purple rings, a ring of small white runes, a
+/// rosette of eight branching white glyphs, and a white orb. `u` and `v` span
+/// the plane.
 fn push_seal(
     lines: &mut Vec<WorldLine>,
+    quads: &mut Vec<WorldQuad>,
     center: [f64; 3],
     u: [f64; 3],
     v: [f64; 3],
@@ -281,35 +328,86 @@ fn push_seal(
     rot: f64,
     alpha: f64,
 ) {
-    push_ring(lines, center, u, v, radius, 30, with_alpha(COLOR_SEAL, alpha), 3.0);
-    push_ring(lines, center, u, v, radius * 0.86, 28, with_alpha(COLOR_SEAL_DIM, alpha), 2.0);
-    push_ring(lines, center, u, v, radius * 0.30, 22, with_alpha(COLOR_SEAL, alpha), 2.5);
-    // Bright centre orb built from tight white rings.
-    push_ring(lines, center, u, v, radius * 0.16, 14, with_alpha(COLOR_ORB, alpha), 3.2);
-    push_ring(lines, center, u, v, radius * 0.10, 12, with_alpha(COLOR_ORB, alpha), 3.2);
-    push_ring(lines, center, u, v, radius * 0.045, 10, with_alpha(COLOR_ORB, alpha), 3.2);
+    // Jagged, cracked outer band of purple/white fragments.
+    let shards = 36usize;
+    let mut prev = [0.0f64; 3];
+    for k in 0..=shards {
+        let ang = rot + TAU * k as f64 / shards as f64;
+        let h = frac(mix((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x51A7));
+        let r = radius * (1.04 + 0.15 * h);
+        let p = plane_point(center, u, v, r, ang);
+        if k > 0 {
+            let color = if k % 3 == 0 {
+                with_alpha(COLOR_GLYPH, alpha * 0.9)
+            } else {
+                with_alpha(COLOR_SEAL, alpha)
+            };
+            lines.push(WorldLine::new(prev, p, color, 2.4, WorldDepth::Tested));
+        }
+        if k < shards && k % 4 == 1 {
+            // Crack running inward from the band.
+            let inner = plane_point(center, u, v, radius * (0.82 + 0.05 * h), ang + 0.06);
+            lines.push(WorldLine::new(
+                p,
+                inner,
+                with_alpha(COLOR_SEAL, alpha * 0.55),
+                1.4,
+                WorldDepth::Tested,
+            ));
+        }
+        prev = p;
+    }
+    // Wisps of violet energy flaring outward from the band.
+    for k in 0..10 {
+        let ang = rot + TAU * (k as f64 + 0.5) / 10.0;
+        let h = frac(mix((k as u64 + 7).wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0x77));
+        let p0 = plane_point(center, u, v, radius * 1.19, ang);
+        let p1 = plane_point(center, u, v, radius * (1.28 + 0.14 * h), ang + 0.10 * (h - 0.5));
+        lines.push(WorldLine::new(
+            p0,
+            p1,
+            with_alpha(COLOR_SEAL_DIM, alpha * 0.7),
+            1.6,
+            WorldDepth::Tested,
+        ));
+    }
+    // Concentric bands.
+    push_ring(lines, center, u, v, radius * 0.98, 30, with_alpha(COLOR_SEAL, alpha), 3.0);
+    push_ring(lines, center, u, v, radius * 0.80, 28, with_alpha(COLOR_SEAL_DIM, alpha), 2.0);
+    push_ring(lines, center, u, v, radius * 0.32, 22, with_alpha(COLOR_SEAL, alpha), 2.5);
+    // Ring of small white runes between the two outer bands.
+    for k in 0..24 {
+        let ang = rot + TAU * k as f64 / 24.0;
+        push_rune(
+            lines,
+            center,
+            u,
+            v,
+            radius * 0.865,
+            ang,
+            with_alpha(COLOR_GLYPH, alpha * 0.85),
+            1.4,
+        );
+    }
     // Rosette: eight radial spines with two pairs of branches each.
     let glyphs = 8usize;
     for k in 0..glyphs {
         let base = rot + TAU * k as f64 / glyphs as f64;
         let p0 = plane_point(center, u, v, radius * 0.34, base);
-        let p1 = plane_point(center, u, v, radius * 0.78, base);
+        let p1 = plane_point(center, u, v, radius * 0.76, base);
         lines.push(WorldLine::new(p0, p1, with_alpha(COLOR_GLYPH, alpha), 2.0, WorldDepth::Tested));
-        for &(rr, off) in &[(0.50_f64, 0.22_f64), (0.64, 0.18)] {
+        for &(rr, off) in &[(0.48_f64, 0.20_f64), (0.62, 0.17)] {
             let q0 = plane_point(center, u, v, radius * rr, base);
-            let q1 = plane_point(center, u, v, radius * (rr + 0.14), base + off);
-            let q2 = plane_point(center, u, v, radius * (rr + 0.14), base - off);
+            let q1 = plane_point(center, u, v, radius * (rr + 0.13), base + off);
+            let q2 = plane_point(center, u, v, radius * (rr + 0.13), base - off);
             lines.push(WorldLine::new(q0, q1, with_alpha(COLOR_GLYPH, alpha), 1.8, WorldDepth::Tested));
             lines.push(WorldLine::new(q0, q2, with_alpha(COLOR_GLYPH, alpha), 1.8, WorldDepth::Tested));
         }
     }
-    // Short ticks between the two outer rings.
-    for k in 0..16 {
-        let ang = rot - TAU * k as f64 / 16.0;
-        let p0 = plane_point(center, u, v, radius * 0.90, ang);
-        let p1 = plane_point(center, u, v, radius * 0.965, ang);
-        lines.push(WorldLine::new(p0, p1, with_alpha(COLOR_SEAL, alpha), 1.5, WorldDepth::Tested));
-    }
+    // White orb: a solid white core quad with close rings and a soft lavender glow.
+    push_plane_quad(quads, center, u, v, radius * 0.11, with_alpha(COLOR_ORB, alpha));
+    push_ring(lines, center, u, v, radius * 0.14, 14, with_alpha(COLOR_ORB, alpha), 3.2);
+    push_ring(lines, center, u, v, radius * 0.22, 18, with_alpha(COLOR_SEAL, alpha * 0.5), 4.5);
 }
 
 /// Red petal quads thrown out from the head point when the cast fires.
@@ -657,7 +755,16 @@ impl Hooks for Mod {
             let grow = ((age as f64 + 1.0) / 4.0).min(1.0);
             let radius = HEAD_SEAL_RADIUS * (0.55 + 0.45 * grow);
             if alpha > 0.02 {
-                push_seal(&mut lines, head, u_head, v_head, radius, phase + age as f64 * 0.22, alpha);
+                push_seal(
+                    &mut lines,
+                    &mut quads,
+                    head,
+                    u_head,
+                    v_head,
+                    radius,
+                    phase + age as f64 * 0.22,
+                    alpha,
+                );
             }
         }
         // 2. Red petal burst out of the head point.
@@ -687,6 +794,7 @@ impl Hooks for Mod {
             let alpha = (((age - SUMMON_TICKS) as f64 + 1.0) / 3.0).min(1.0);
             push_seal(
                 &mut lines,
+                &mut quads,
                 ground,
                 [1.0, 0.0, 0.0],
                 [0.0, 0.0, 1.0],
