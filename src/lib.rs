@@ -652,7 +652,6 @@ impl Hooks for Mod {
         let HostSide::Server(server) = host else {
             return;
         };
-        let host: &dyn Host = &*server;
         let mut state = lock();
         let mut pulls = std::mem::take(&mut state.pulls);
         let mut i = 0usize;
@@ -661,12 +660,17 @@ impl Hooks for Mod {
             let ticks_left = pulls[i].ticks_left;
             let target = pulls[i].target;
             let owner_entity = pulls[i].owner_entity;
-            let mut keep = ticks_left > 0 && target.is_alive(host) == Some(true);
+            let mut keep = ticks_left > 0;
             let mut pos_eye: Option<([f64; 3], [f64; 3])> = None;
             if keep {
-                match (target.position(host), owner_entity.eye_position(host)) {
-                    (Some(pos), Some(eye)) => pos_eye = Some((pos, eye)),
-                    _ => keep = false,
+                let host: &dyn Host = &*server;
+                if target.is_alive(host) == Some(true) {
+                    match (target.position(host), owner_entity.eye_position(host)) {
+                        (Some(pos), Some(eye)) => pos_eye = Some((pos, eye)),
+                        _ => keep = false,
+                    }
+                } else {
+                    keep = false;
                 }
             }
             if keep {
@@ -676,7 +680,11 @@ impl Hooks for Mod {
                     let dz = eye[2] - pos[2];
                     let dist = (dx * dx + dy * dy + dz * dz).sqrt();
                     if dist <= CHAIN_STOP_DISTANCE {
-                        if let Some(level) = target.level(host) {
+                        let level = {
+                            let host: &dyn Host = &*server;
+                            target.level(host)
+                        };
+                        if let Some(level) = level {
                             let _ = level.play_sound(
                                 server,
                                 CHAIN_SOUND_HIT,
