@@ -10,18 +10,14 @@
 //! quads submitted from `submit_custom_geometry`), not vanilla particles, so
 //! a launcher's low-performance particle setting does not cull them:
 //!
-//! * the purple magic seal (jagged cracked outer band with outward wisps and a
+//! * a purple magic seal (jagged cracked outer band with outward wisps and a
 //!   smoky haze, rune ring, glowing rings, white branching glyphs, white orb
-//!   with a lavender bloom) is summoned in place directly behind the player's
-//!   back as one upright vertical circle, at the fixed spot where the player
-//!   cast; it stays in its summon place and does not follow the player,
-//! * red petal quads burst out of that circle and a white splash ring expands
-//!   around it as it materializes, and its haze pulses while it is open,
-//! * the chain shoots out of the circle toward the mob with a slight bow while
-//!   it finds the target, straightens once it attaches, and retracts into the
-//!   circle while the mob is pulled,
-//! * a white slash crescent sweeps out ahead of the player as the chain fires,
-//! * when the chain ends the circle shrinks and fades away.
+//!   with a lavender bloom) opens directly on the player's back at the spot
+//!   the spell was cast, and stays there while the chain is live,
+//! * the chain shoots out of that portal in a slight curve toward the mob,
+//!   straightens when it attaches, and retracts back into the portal as the
+//!   portal shrinks and fades once the chain ends,
+//! * a white slash crescent sweeps out ahead of the player as the chain fires.
 
 use std::f64::consts::{PI, TAU};
 use std::ops::ControlFlow;
@@ -56,31 +52,25 @@ const COLOR_SEAL: u32 = 0xFFB0_7CFF;
 const COLOR_SEAL_DIM: u32 = 0xFF7E_57C2;
 const COLOR_GLYPH: u32 = 0xFFF3_EAFF;
 const COLOR_ORB: u32 = 0xFFFF_FFFF;
-const COLOR_PETAL: u32 = 0xFFE2_3B57;
-const COLOR_SPLASH: u32 = 0xFFFF_FFFF;
 
-/// Ticks the seal takes to materialize before the chain fires.
-const SUMMON_TICKS: i64 = 8;
-/// Ticks the red petal burst lasts.
-const PETAL_TICKS: i64 = 7;
-/// Ticks the white splash ring lasts.
-const SPLASH_TICKS: i64 = 9;
-/// Radius of the summoned circle floating behind the player's back, in blocks.
+/// Ticks the chain takes to shoot out to the target in a curve.
+const EXTEND_TICKS: i64 = 6;
+/// Lateral bulge of the curving chain at its middle, as a fraction of its length.
+const CHAIN_CURVE_LATERAL: f64 = 0.10;
+/// Downward droop of the curving chain at its middle, as a fraction of its length.
+const CHAIN_CURVE_DROOP: f64 = 0.06;
+/// Radius of the portal seal on the player's back, in blocks.
 const BACK_SEAL_RADIUS: f64 = 0.95;
-/// Height above the feet where the circle's centre sits, in blocks.
+/// Height above the feet where the portal sits (chest height), in blocks.
 const BACK_SEAL_LIFT: f64 = 1.15;
-/// Distance behind the player where the circle sits, in blocks.
+/// Distance behind the player where the portal floats, in blocks.
 const BACK_SEAL_OFFSET: f64 = 0.40;
-/// How fast the circle spins, radians per tick.
+/// Ticks the portal takes to open at the cast spot.
+const PORTAL_OPEN_TICKS: i64 = 4;
+/// How fast the portal spins, radians per tick.
 const SEAL_SPIN: f64 = 0.035;
-/// Ticks the circle takes to close (shrink, fade, chain retract) at the end.
+/// Ticks the portal takes to close (shrink, fade, chain retract) at the end.
 const CLOSE_TICKS: i64 = 8;
-/// Ticks the chain takes to shoot out from the circle to the mob.
-const CHAIN_EXTEND_TICKS: i64 = 5;
-/// Most sideways bow of the chain while it is still flying toward the mob, in blocks.
-const CHAIN_CURVE: f64 = 0.55;
-/// Number of red petals in the cast burst.
-const PETALS: usize = 14;
 /// Ticks the slash crescent stays up.
 const SLASH_TICKS: i64 = 7;
 /// Half-angle the slash crescent sweeps, in degrees.
@@ -102,20 +92,12 @@ struct Pull {
     ticks_left: i32,
 }
 
-/// Where the circle was summoned: a fixed spot in the world directly behind
-/// the player's back, with the two axes spanning its upright plane.
-#[derive(Clone, Copy)]
-struct PortalSpot {
-    center: [f64; 3],
-    u: [f64; 3],
-    v: [f64; 3],
-}
-
 /// The client's copy of the chain effect, started by its own right-click.
 struct ClientFx {
     target: EntityRef,
     start_time: Option<i64>,
-    portal: Option<PortalSpot>,
+    portal_center: Option<[f64; 3]>,
+    portal_u: Option<[f64; 3]>,
     close_time: Option<i64>,
     last_target: Option<[f64; 3]>,
     phase: f64,
@@ -465,134 +447,121 @@ fn push_seal(
     push_ring(lines, center, u, v, radius * 0.22, 18, with_alpha(COLOR_SEAL, alpha * 0.5), 4.5);
 }
 
-/// Red petal quads thrown out from the summoned circle centre when the cast fires.
-fn push_petals(
-    quads: &mut Vec<WorldQuad>,
-    head: [f64; 3],
-    left: [f64; 3],
-    up: [f64; 3],
-    age: i64,
-    seed: u64,
-) {
-    let t = age as f64;
-    let life = PETAL_TICKS as f64;
-    let fade = (1.0 - t / life).clamp(0.0, 1.0);
-    if fade <= 0.0 {
-        return;
+/// Control-point offset for a curving chain between `from` and `to`: the chain
+/// bulges by half of this at its middle. `amp` scales the curve (0 = straight).
+fn chain_bend(from: [f64; 3], to: [f64; 3], amp: f64) -> [f64; 3] {
+    if amp <= 0.0 {
+        return [0.0, 0.0, 0.0];
     }
-    for k in 0..PETALS {
-        let kseed = mix(seed ^ (k as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let yaw = frac(kseed) * TAU;
-        let elev = frac(mix(kseed ^ 0xAA11)) * 0.85 + 0.05;
-        let horiz = (1.0 - elev * elev).max(0.0).sqrt();
-        let dir = [yaw.cos() * horiz, elev, yaw.sin() * horiz];
-        let speed = 0.10 + frac(mix(kseed ^ 0xBB22)) * 0.22;
-        let drift = 0.0035 * t * t;
-        let p = [
-            head[0] + dir[0] * speed * t,
-            head[1] + dir[1] * speed * t - drift,
-            head[2] + dir[2] * speed * t,
-        ];
-        let size = 0.085 * (1.0 - 0.45 * t / life);
-        let spin = frac(mix(kseed ^ 0xCC33)) * TAU + t * 0.55;
-        let (s, c) = spin.sin_cos();
-        let e1 = [
-            left[0] * c + up[0] * s,
-            left[1] * c + up[1] * s,
-            left[2] * c + up[2] * s,
-        ];
-        let e2 = [
-            -left[0] * s + up[0] * c,
-            -left[1] * s + up[1] * c,
-            -left[2] * s + up[2] * c,
-        ];
-        let w = size * 0.55;
-        let l = size * 1.45;
-        let tl = [p[0] - e1[0] * w + e2[0] * l, p[1] - e1[1] * w + e2[1] * l, p[2] - e1[2] * w + e2[2] * l];
-        let bl = [p[0] - e1[0] * w - e2[0] * l, p[1] - e1[1] * w - e2[1] * l, p[2] - e1[2] * w - e2[2] * l];
-        let br = [p[0] + e1[0] * w - e2[0] * l, p[1] + e1[1] * w - e2[1] * l, p[2] + e1[2] * w - e2[2] * l];
-        let tr = [p[0] + e1[0] * w + e2[0] * l, p[1] + e1[1] * w + e2[1] * l, p[2] + e1[2] * w + e2[2] * l];
-        quads.push(WorldQuad::new(
-            [tl, bl, br, tr],
-            with_alpha(COLOR_PETAL, fade),
-            WorldDepth::Tested,
-        ));
+    let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if dist < 0.05 {
+        return [0.0, 0.0, 0.0];
     }
+    let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
+    let s = cross(dir, [0.0, 1.0, 0.0]);
+    let sl = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+    let side = if sl < 1e-4 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [s[0] / sl, s[1] / sl, s[2] / sl]
+    };
+    let lateral = 2.0 * CHAIN_CURVE_LATERAL * dist * amp;
+    let droop = 2.0 * CHAIN_CURVE_DROOP * dist * amp;
+    [side[0] * lateral, -droop, side[2] * lateral]
 }
 
-/// A chain drawn as interlocking elliptical links in alternating planes.
-/// `sag` bows the chain sideways along a quadratic Bezier while it is still
-/// flying toward the target; at 0 the chain is a straight line.
-fn push_chain(
+/// A chain drawn as interlocking elliptical links along a quadratic curve.
+/// `bend` is the control-point offset from the straight midpoint. `reach` draws
+/// only the first `reach` of the curve (0..=1).
+fn push_chain_curve(
     lines: &mut Vec<WorldLine>,
     from: [f64; 3],
     to: [f64; 3],
-    sag: f64,
+    bend: [f64; 3],
+    reach: f64,
     color: u32,
     width: f32,
 ) {
+    let reach = reach.clamp(0.0, 1.0);
+    if reach <= 0.01 {
+        return;
+    }
     let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
     let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
     if dist < 0.05 {
         return;
     }
-    let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
-    let helper = if dir[1].abs() > 0.92 {
-        [1.0, 0.0, 0.0]
-    } else {
-        [0.0, 1.0, 0.0]
-    };
-    let side = normalize(cross(dir, helper));
-    let mid = [
-        (from[0] + to[0]) * 0.5,
-        (from[1] + to[1]) * 0.5,
-        (from[2] + to[2]) * 0.5,
-    ];
     let ctrl = [
-        mid[0] + side[0] * sag,
-        mid[1] + side[1] * sag,
-        mid[2] + side[2] * sag,
+        (from[0] + to[0]) * 0.5 + bend[0],
+        (from[1] + to[1]) * 0.5 + bend[1],
+        (from[2] + to[2]) * 0.5 + bend[2],
     ];
-    let links = ((dist / 0.26).ceil() as usize).clamp(3, 36);
-    let step = dist / links as f64;
+    let samples = 18usize;
+    let mut pts: Vec<[f64; 3]> = Vec::with_capacity(samples + 1);
+    let mut cum: Vec<f64> = Vec::with_capacity(samples + 1);
+    let mut total = 0.0;
+    for i in 0..=samples {
+        let s = reach * i as f64 / samples as f64;
+        let u = 1.0 - s;
+        let p = [
+            u * u * from[0] + 2.0 * u * s * ctrl[0] + s * s * to[0],
+            u * u * from[1] + 2.0 * u * s * ctrl[1] + s * s * to[1],
+            u * u * from[2] + 2.0 * u * s * ctrl[2] + s * s * to[2],
+        ];
+        if i > 0 {
+            let q = pts[i - 1];
+            total += ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt();
+        }
+        pts.push(p);
+        cum.push(total);
+    }
+    if total < 0.05 {
+        return;
+    }
+    let links = ((total / 0.26).ceil() as usize).clamp(1, 36);
+    let step = total / links as f64;
     let half_len = step * 0.72;
     let half_wid = (step * 0.36).min(0.13);
     let segs = 8usize;
+    let mut si = 0usize;
     for i in 0..links {
-        let t = (i as f64 + 0.5) / links as f64;
-        let w = 1.0 - t;
-        let p = [
-            w * w * from[0] + 2.0 * w * t * ctrl[0] + t * t * to[0],
-            w * w * from[1] + 2.0 * w * t * ctrl[1] + t * t * to[1],
-            w * w * from[2] + 2.0 * w * t * ctrl[2] + t * t * to[2],
+        let target = total * (i as f64 + 0.5) / links as f64;
+        while si + 1 < samples && cum[si + 1] < target {
+            si += 1;
+        }
+        let p0 = pts[si];
+        let p1 = pts[si + 1];
+        let seg = (cum[si + 1] - cum[si]).max(1e-6);
+        let f = ((target - cum[si]) / seg).clamp(0.0, 1.0);
+        let center = [
+            p0[0] + (p1[0] - p0[0]) * f,
+            p0[1] + (p1[1] - p0[1]) * f,
+            p0[2] + (p1[2] - p0[2]) * f,
         ];
-        let tangent = normalize([
-            2.0 * w * (ctrl[0] - from[0]) + 2.0 * t * (to[0] - ctrl[0]),
-            2.0 * w * (ctrl[1] - from[1]) + 2.0 * t * (to[1] - ctrl[1]),
-            2.0 * w * (ctrl[2] - from[2]) + 2.0 * t * (to[2] - ctrl[2]),
-        ]);
-        let helper2 = if tangent[1].abs() > 0.92 {
+        let dir = normalize([p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]]);
+        let helper = if dir[1].abs() > 0.92 {
             [1.0, 0.0, 0.0]
         } else {
             [0.0, 1.0, 0.0]
         };
-        let tside = normalize(cross(tangent, helper2));
-        let tup = normalize(cross(tside, tangent));
-        let perp = if i % 2 == 0 { tside } else { tup };
+        let side = normalize(cross(dir, helper));
+        let up = normalize(cross(side, dir));
+        let perp = if i % 2 == 0 { side } else { up };
         let mut prev = [
-            p[0] + tangent[0] * half_len,
-            p[1] + tangent[1] * half_len,
-            p[2] + tangent[2] * half_len,
+            center[0] + dir[0] * half_len,
+            center[1] + dir[1] * half_len,
+            center[2] + dir[2] * half_len,
         ];
         for k in 1..=segs {
             let (s, c) = (TAU * k as f64 / segs as f64).sin_cos();
-            let q = [
-                p[0] + tangent[0] * half_len * c + perp[0] * half_wid * s,
-                p[1] + tangent[1] * half_len * c + perp[1] * half_wid * s,
-                p[2] + tangent[2] * half_len * c + perp[2] * half_wid * s,
+            let p = [
+                center[0] + dir[0] * half_len * c + perp[0] * half_wid * s,
+                center[1] + dir[1] * half_len * c + perp[1] * half_wid * s,
+                center[2] + dir[2] * half_len * c + perp[2] * half_wid * s,
             ];
-            lines.push(WorldLine::new(prev, q, color, width, WorldDepth::Tested));
-            prev = q;
+            lines.push(WorldLine::new(prev, p, color, width, WorldDepth::Tested));
+            prev = p;
         }
     }
 }
@@ -671,7 +640,8 @@ impl Hooks for Mod {
                 lock().fx = Some(ClientFx {
                     target,
                     start_time: None,
-                    portal: None,
+                    portal_center: None,
+                    portal_u: None,
                     close_time: None,
                     last_target: None,
                     phase: 0.0,
@@ -748,8 +718,8 @@ impl Hooks for Mod {
         let _ = target.sync_velocity(server);
     }
 
-    /// Each client frame: draw the summoned circle behind the player's back,
-    /// the petal burst, the splash ring, the chain and the slash crescent.
+    /// Each client frame: draw the seal portal on the player's back, the chain
+    /// links and the slash crescent.
     fn submit_custom_geometry(&self, host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) {
         let h: &dyn Host = host;
         let view = event.view;
@@ -763,6 +733,7 @@ impl Hooks for Mod {
             return;
         };
         let look = look_vector(&rot);
+        // Horizontal forward from the player's rotation, for the portal plane.
         let hl = (look[0] * look[0] + look[2] * look[2]).sqrt();
         let (fwd_x, fwd_z) = if hl > 1e-4 {
             (look[0] / hl, look[2] / hl)
@@ -770,7 +741,7 @@ impl Hooks for Mod {
             (0.0, 1.0)
         };
 
-        let (age, phase, seed, close_age, target_pos_opt, portal) = {
+        let (age, phase, close_age, target_pos_opt, portal_center, portal_u) = {
             let mut state = lock();
             let Some(fx) = state.fx.as_mut() else {
                 return;
@@ -784,19 +755,15 @@ impl Hooks for Mod {
                 );
                 fx.seed = seed;
                 fx.phase = frac(mix(seed ^ 0x3333)) * TAU;
-            }
-            // The summon spot is fixed once, directly behind the player's back
-            // at the moment of the cast; afterwards it never follows the player.
-            if fx.portal.is_none() {
-                fx.portal = Some(PortalSpot {
-                    center: [
-                        feet[0] - fwd_x * BACK_SEAL_OFFSET,
-                        feet[1] + BACK_SEAL_LIFT,
-                        feet[2] - fwd_z * BACK_SEAL_OFFSET,
-                    ],
-                    u: [-fwd_z, 0.0, fwd_x],
-                    v: [0.0, 1.0, 0.0],
-                });
+                // The seal opens directly behind the player's back at the cast
+                // spot. It is fixed in the world and does not follow the player.
+                let back = [-fwd_x, 0.0, -fwd_z];
+                fx.portal_center = Some([
+                    feet[0] + back[0] * BACK_SEAL_OFFSET,
+                    feet[1] + BACK_SEAL_LIFT,
+                    feet[2] + back[2] * BACK_SEAL_OFFSET,
+                ]);
+                fx.portal_u = Some([-fwd_z, 0.0, fwd_x]);
             }
             let age = game_time - start;
             let target_pos = fx.target.position(h);
@@ -819,24 +786,26 @@ impl Hooks for Mod {
                 }
             }
             let phase = fx.phase;
-            let seed = fx.seed;
             let last = fx.last_target;
-            let portal = fx.portal.unwrap();
             let close_age = fx.close_time.map(|ct| game_time - ct);
+            let portal_center = fx.portal_center.unwrap_or(eye);
+            let portal_u = fx.portal_u.unwrap_or([-fwd_z, 0.0, fwd_x]);
             if close_age.map_or(false, |c| c >= CLOSE_TICKS) {
                 state.fx = None;
                 return;
             }
-            (age, phase, seed, close_age, last, portal)
+            (age, phase, close_age, last, portal_center, portal_u)
         };
 
         let mut lines: Vec<WorldLine> = Vec::with_capacity(640);
         let mut quads: Vec<WorldQuad> = Vec::with_capacity(32);
 
-        // 1. One upright vertical circle summoned in place directly behind the
-        //    player's back. It grows and fades in at the cast spot, stays there
-        //    while the chain is live, then shrinks and fades out at the end.
-        let open = ((age + 1) as f64 / 4.0).min(1.0);
+        let v_up = [0.0, 1.0, 0.0];
+
+        // 1. The seal portal directly on the player's back, at the cast spot.
+        //    It grows in, its haze pulses while open, and when the chain ends
+        //    it shrinks and fades.
+        let open = ((age as f64 + 1.0) / PORTAL_OPEN_TICKS as f64).min(1.0);
         let (close_scale, close_alpha, retract) = match close_age {
             Some(c) => {
                 let t = (c as f64 / CLOSE_TICKS as f64).clamp(0.0, 1.0);
@@ -850,100 +819,88 @@ impl Hooks for Mod {
             push_seal(
                 &mut lines,
                 &mut quads,
-                portal.center,
-                portal.u,
-                portal.v,
+                portal_center,
+                portal_u,
+                v_up,
                 radius,
                 phase + age as f64 * SEAL_SPIN + close_age.unwrap_or(0) as f64 * 0.12,
                 alpha,
                 game_time as f64,
             );
         }
-        // 2. Red petal burst out of the summoned circle.
-        if age <= PETAL_TICKS {
-            let cl = view.camera_left();
-            let cu = view.camera_up();
-            let left = [cl[0] as f64, cl[1] as f64, cl[2] as f64];
-            let up = [cu[0] as f64, cu[1] as f64, cu[2] as f64];
-            push_petals(&mut quads, portal.center, left, up, age, seed);
-        }
-        // 3. White splash ring and spikes around the summoned circle.
-        if age >= 1 && age <= SPLASH_TICKS {
-            let t = (age - 1) as f64 / (SPLASH_TICKS - 1) as f64;
-            let sa = (1.0 - t).clamp(0.0, 1.0);
-            let r = 0.15 + 0.95 * t;
-            push_ring(&mut lines, portal.center, portal.u, portal.v, r, 22, with_alpha(COLOR_SPLASH, sa), 2.5);
-            for k in 0..10 {
-                let ang = phase + TAU * k as f64 / 10.0;
-                let p0 = plane_point(portal.center, portal.u, portal.v, r * 0.75, ang);
-                let p1 = plane_point(portal.center, portal.u, portal.v, r * 1.3, ang);
-                lines.push(WorldLine::new(p0, p1, with_alpha(COLOR_SPLASH, sa), 2.0, WorldDepth::Tested));
-            }
-        }
-        // 4. Chain: shoots from the circle toward the mob with a slight bow while
-        //    it finds the target, goes straight once attached, and retracts into
-        //    the circle while the mob is pulled.
-        if age >= SUMMON_TICKS {
-            if let Some(tp) = target_pos_opt {
-                let chest = [tp[0], tp[1] + 1.0, tp[2]];
-                if retract < 1.0 {
-                    let ext = ((age - SUMMON_TICKS) as f64 / CHAIN_EXTEND_TICKS as f64).clamp(0.0, 1.0);
-                    let full = [
-                        chest[0] - portal.center[0],
-                        chest[1] - portal.center[1],
-                        chest[2] - portal.center[2],
-                    ];
-                    let full_len = (full[0] * full[0] + full[1] * full[1] + full[2] * full[2]).sqrt();
-                    let reach = (1.0 - retract) * ext;
-                    let chain_end = [
-                        portal.center[0] + full[0] * reach,
-                        portal.center[1] + full[1] * reach,
-                        portal.center[2] + full[2] * reach,
-                    ];
-                    let sag = (full_len * reach * 0.10).min(CHAIN_CURVE) * (1.0 - ext);
-                    push_chain(&mut lines, portal.center, chain_end, sag, COLOR_CHAIN, 2.6);
+        // 2. The chain from that portal to the mob's chest. It shoots out in a
+        //    slight curve while it finds the target, straightens once attached,
+        //    and on close retracts back into the portal.
+        if let Some(tp) = target_pos_opt {
+            let chest = [tp[0], tp[1] + 1.0, tp[2]];
+            if retract < 1.0 {
+                let chain_end = [
+                    portal_center[0] + (chest[0] - portal_center[0]) * (1.0 - retract),
+                    portal_center[1] + (chest[1] - portal_center[1]) * (1.0 - retract),
+                    portal_center[2] + (chest[2] - portal_center[2]) * (1.0 - retract),
+                ];
+                if age < EXTEND_TICKS {
+                    let t = (age as f64 / EXTEND_TICKS as f64).clamp(0.0, 1.0);
+                    let bend = chain_bend(portal_center, chain_end, 1.0 - t * t);
+                    push_chain_curve(
+                        &mut lines,
+                        portal_center,
+                        chain_end,
+                        bend,
+                        t.max(0.10),
+                        COLOR_CHAIN,
+                        2.6,
+                    );
+                } else {
+                    push_chain_curve(
+                        &mut lines,
+                        portal_center,
+                        chain_end,
+                        [0.0, 0.0, 0.0],
+                        1.0,
+                        COLOR_CHAIN,
+                        2.6,
+                    );
                 }
             }
         }
-        // 5. White slash crescent sweeping out ahead of the player as the chain fires.
-        if age >= SUMMON_TICKS {
-            let slash_age = age - SUMMON_TICKS;
-            if slash_age < SLASH_TICKS {
-                let cf = view.camera_forward();
-                let fwd = [cf[0] as f64, cf[1] as f64, cf[2] as f64];
-                let fade = 1.0 - slash_age as f64 / SLASH_TICKS as f64;
-                let alpha = (fade * 210.0).clamp(0.0, 255.0) as u32;
-                let color = (alpha << 24) | SLASH_RGB;
-                let hlen = (fwd[0] * fwd[0] + fwd[2] * fwd[2]).sqrt();
-                if hlen > 1e-4 {
-                    let sx = fwd[0] / hlen;
-                    let sz = fwd[2] / hlen;
-                    let (rx, rz) = (-sz, sx);
-                    let base = [eye[0], eye[1] - 0.35, eye[2]];
-                    let half = SLASH_HALF_ANGLE.to_radians();
-                    for i in 0..SLASH_PIECES {
-                        let t0 = i as f64 / SLASH_PIECES as f64;
-                        let t1 = (i + 1) as f64 / SLASH_PIECES as f64;
-                        let a0 = -half + 2.0 * half * t0;
-                        let a1 = -half + 2.0 * half * t1;
-                        let s0 = (PI * t0).sin();
-                        let s1 = (PI * t1).sin();
-                        let o0 = SLASH_INNER + SLASH_BULGE * s0;
-                        let o1 = SLASH_INNER + SLASH_BULGE * s1;
-                        let i0 = o0 - SLASH_THICKNESS * s0;
-                        let i1 = o1 - SLASH_THICKNESS * s1;
-                        let d0 = [sx * a0.cos() + rx * a0.sin(), sz * a0.cos() + rz * a0.sin()];
-                        let d1 = [sx * a1.cos() + rx * a1.sin(), sz * a1.cos() + rz * a1.sin()];
-                        let p_in0 = [base[0] + d0[0] * i0, base[1], base[2] + d0[1] * i0];
-                        let p_out0 = [base[0] + d0[0] * o0, base[1], base[2] + d0[1] * o0];
-                        let p_out1 = [base[0] + d1[0] * o1, base[1], base[2] + d1[1] * o1];
-                        let p_in1 = [base[0] + d1[0] * i1, base[1], base[2] + d1[1] * i1];
-                        quads.push(WorldQuad::new(
-                            [p_in0, p_out0, p_out1, p_in1],
-                            color,
-                            WorldDepth::Tested,
-                        ));
-                    }
+        // 3. White slash crescent sweeping out ahead of the player as the chain fires.
+        let slash_age = age;
+        if slash_age < SLASH_TICKS {
+            let cf = view.camera_forward();
+            let fwd = [cf[0] as f64, cf[1] as f64, cf[2] as f64];
+            let fade = 1.0 - slash_age as f64 / SLASH_TICKS as f64;
+            let alpha = (fade * 210.0).clamp(0.0, 255.0) as u32;
+            let color = (alpha << 24) | SLASH_RGB;
+            let hlen = (fwd[0] * fwd[0] + fwd[2] * fwd[2]).sqrt();
+            if hlen > 1e-4 {
+                let sx = fwd[0] / hlen;
+                let sz = fwd[2] / hlen;
+                let (rx, rz) = (-sz, sx);
+                let base = [eye[0], eye[1] - 0.35, eye[2]];
+                let half = SLASH_HALF_ANGLE.to_radians();
+                for i in 0..SLASH_PIECES {
+                    let t0 = i as f64 / SLASH_PIECES as f64;
+                    let t1 = (i + 1) as f64 / SLASH_PIECES as f64;
+                    let a0 = -half + 2.0 * half * t0;
+                    let a1 = -half + 2.0 * half * t1;
+                    let s0 = (PI * t0).sin();
+                    let s1 = (PI * t1).sin();
+                    let o0 = SLASH_INNER + SLASH_BULGE * s0;
+                    let o1 = SLASH_INNER + SLASH_BULGE * s1;
+                    let i0 = o0 - SLASH_THICKNESS * s0;
+                    let i1 = o1 - SLASH_THICKNESS * s1;
+                    let d0 = [sx * a0.cos() + rx * a0.sin(), sz * a0.cos() + rz * a0.sin()];
+                    let d1 = [sx * a1.cos() + rx * a1.sin(), sz * a1.cos() + rz * a1.sin()];
+                    let p_in0 = [base[0] + d0[0] * i0, base[1], base[2] + d0[1] * i0];
+                    let p_out0 = [base[0] + d0[0] * o0, base[1], base[2] + d0[1] * o0];
+                    let p_out1 = [base[0] + d1[0] * o1, base[1], base[2] + d1[1] * o1];
+                    let p_in1 = [base[0] + d1[0] * i1, base[1], base[2] + d1[1] * i1];
+                    quads.push(WorldQuad::new(
+                        [p_in0, p_out0, p_out1, p_in1],
+                        color,
+                        WorldDepth::Tested,
+                    ));
                 }
             }
         }
