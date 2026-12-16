@@ -19,13 +19,15 @@ Draft port of the scythe to Sunrise native format. Compiles against SDK 814d486 
 
 ## Chain effects (client, `submit_custom_geometry`)
 - Drawn as engine world geometry (`WorldLine` / `WorldQuad`, unlit, depth tested), not vanilla particles, so a launcher's low-performance particle setting does not cull them.
+- The seal is drawn layer by layer to match the reference art: a jagged cracked outer band of purple/white fragments with inward cracks and outward violet wisps, concentric purple rings (0.98x, 0.80x, 0.32x), a ring of 24 small white rune zigzags, a rosette of eight branching white glyphs, a solid white orb quad with a tight white ring and a soft lavender halo ring.
 - On right-click the client picks the same cone target and runs the effect from its own `game_time`:
-  - ticks 0-8: an upright purple magic seal (rings, white orb, eight branching white glyphs, tick marks) fades in above the player's head in a vertical plane, growing to full size;
+  - ticks 0-8: the purple magic seal fades in above the player's head in a vertical plane, growing to full size;
   - ticks 0-7: 14 red petal quads burst out of the head point and fall;
   - ticks 1-9: a white splash ring with spikes expands at the head point;
   - from tick 8: the seal appears flat on the ground at a random spot behind the player (2.2-3.8 blocks back, up to 75 degrees either side of straight behind), spinning slowly;
   - from tick 8: the chain runs from that ground circle to the mob's chest as interlocking elliptical links in alternating planes (one link per 0.26 blocks);
   - ticks 8-15: a white slash crescent sweeps out ahead of the player's look, fading.
+- The same seal code drives the upright and flat seals, so both get the same layers.
 - Effect ends at 40 ticks, or earlier if the mob dies or reaches the 1.5-block stop distance.
 - Per-cast randomness is seeded from the start tick and the player's position; there is no rng in the vocab.
 - Not yet verified in game.
