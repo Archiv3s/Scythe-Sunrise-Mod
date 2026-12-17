@@ -101,6 +101,9 @@ struct Pull {
     ticks_left: i32,
     center: [f64; 3],
     locked: bool,
+    /// Set when the pull is done pulling but its seal is still playing the
+    /// 8-tick close animation: no more movement, just tick down and drop.
+    closing: bool,
 }
 
 /// Server-side hold lock: the mob `target` is pinned at `anchor` while
@@ -707,6 +710,7 @@ impl Hooks for Mod {
                                 ticks_left: 0,
                                 center,
                                 locked: true,
+                                closing: false,
                             });
                             sound_at = Some(tpos);
                         }
@@ -734,6 +738,7 @@ impl Hooks for Mod {
                     .find(|p| {
                         p.owner_entity == me
                             && !p.locked
+                            && !p.closing
                             && p.ticks_left > CLOSE_TICKS as i32
                             && p.target.is_alive(host) == Some(true)
                     })
@@ -761,6 +766,7 @@ impl Hooks for Mod {
                             ticks_left: 0,
                             center,
                             locked: true,
+                            closing: false,
                         });
                         sound_at = Some(anchor);
                     }
@@ -796,6 +802,7 @@ impl Hooks for Mod {
                     ticks_left: CHAIN_HOLD_TICKS,
                     center,
                     locked: false,
+                    closing: false,
                 });
                 drop(state);
                 if let (Some(level), Some(pos)) = (me.level(host), sound_at) {
@@ -919,7 +926,6 @@ impl Hooks for Mod {
         let HostSide::Server(server) = host else {
             return;
         };
-        let h: &dyn Host = &*server;
         let mut state = lock();
         if state.cooldown_ticks > 0 {
             state.cooldown_ticks -= 1;
@@ -927,12 +933,16 @@ impl Hooks for Mod {
         // Hold lock: let go once right-clicks stop arriving for the grace time,
         // or when the locked mob dies. The released seals close over CLOSE_TICKS.
         if let Some(lk) = state.lock {
-            let alive = lk.target.is_alive(h) == Some(true);
+            let alive = {
+                let h: &dyn Host = &*server;
+                lk.target.is_alive(h) == Some(true)
+            };
             if !alive || lk.hold_left <= 1 {
                 state.lock = None;
                 for p in state.pulls.iter_mut() {
                     if p.locked {
                         p.locked = false;
+                        p.closing = true;
                         p.ticks_left = CLOSE_TICKS as i32;
                     }
                 }
@@ -946,6 +956,7 @@ impl Hooks for Mod {
         let mut i = 0usize;
         while i < pulls.len() {
             let locked = pulls[i].locked;
+            let closing = pulls[i].closing;
             if !locked {
                 pulls[i].ticks_left -= 1;
             }
@@ -955,17 +966,23 @@ impl Hooks for Mod {
             let center = pulls[i].center;
             let mut keep = locked || ticks_left > 0;
             let mut pos_cur: Option<[f64; 3]> = None;
-            if keep {
-                if target.is_alive(h) == Some(true) && owner_entity.eye_position(h).is_some() {
-                    match target.position(h) {
-                        Some(p) => pos_cur = Some(p),
-                        None => keep = false,
+            if keep && !closing {
+                let h: &dyn Host = &*server;
+                let ok = target.is_alive(h) == Some(true) && owner_entity.eye_position(h).is_some();
+                let pos_opt = if ok { target.position(h) } else { None };
+                match pos_opt {
+                    Some(p) => pos_cur = Some(p),
+                    None => {
+                        if locked || ticks_left > 0 {
+                            pulls[i].closing = true;
+                            pulls[i].ticks_left = CLOSE_TICKS as i32;
+                        } else {
+                            keep = false;
+                        }
                     }
-                } else {
-                    keep = false;
                 }
             }
-            if keep {
+            if keep && !closing {
                 if let Some(pos) = pos_cur {
                     if locked {
                         // Hold: pin the mob at the lock anchor.
@@ -990,7 +1007,10 @@ impl Hooks for Mod {
                         let dz = center[2] - pos[2];
                         let dist = (dx * dx + dy * dy + dz * dz).sqrt();
                         if dist <= CHAIN_STOP_DISTANCE {
-                            let level = target.level(h);
+                            let level = {
+                                let h: &dyn Host = &*server;
+                                target.level(h)
+                            };
                             if let Some(level) = level {
                                 let _ = level.play_sound(
                                     server,
@@ -1002,9 +1022,11 @@ impl Hooks for Mod {
                                     None,
                                 );
                             }
-                            keep = false;
+                            pulls[i].closing = true;
+                            pulls[i].ticks_left = CLOSE_TICKS as i32;
                         } else if dist <= 0.0 || dist > CHAIN_RANGE * 2.0 + 8.0 {
-                            keep = false;
+                            pulls[i].closing = true;
+                            pulls[i].ticks_left = CLOSE_TICKS as i32;
                         } else {
                             let inv = 1.0 / dist;
                             let speed = (dist * 0.08).clamp(0.05, PULL_SPEED_MAX);
@@ -1056,6 +1078,18 @@ impl Hooks for Mod {
         {
             let mut state = lock();
             let had_fx = !state.fx.is_empty();
+            // The hold lock let go (right-clicks stopped, or its target died):
+            // force-close every seal of that target over CLOSE_TICKS.
+            if let Some(lk) = state.client_lock {
+                if game_time > lk.until || lk.target.is_alive(h) != Some(true) {
+                    for fx in state.fx.iter_mut() {
+                        if fx.target == lk.target && fx.close_time.is_none() {
+                            fx.close_time = Some(game_time);
+                        }
+                    }
+                    state.client_lock = None;
+                }
+            }
             let lock_until: Option<(EntityRef, i64)> = state.client_lock.map(|lk| (lk.target, lk.until));
             state.fx.retain_mut(|fx| {
                 let start = *fx.start_time.get_or_insert(game_time);
@@ -1096,14 +1130,14 @@ impl Hooks for Mod {
                 });
                 true
             });
+            // Cooldown starts once every seal of the sequence has finished closing.
+            if had_fx && state.fx.is_empty() {
+                state.client_cooldown_until = game_time + COOLDOWN_TICKS;
+            }
             if let Some(lk) = state.client_lock {
                 if game_time > lk.until {
                     state.client_lock = None;
                 }
-            }
-            // Cooldown starts once every seal of the sequence has finished closing.
-            if had_fx && state.fx.is_empty() {
-                state.client_cooldown_until = game_time + COOLDOWN_TICKS;
             }
         }
         if draws.is_empty() {
