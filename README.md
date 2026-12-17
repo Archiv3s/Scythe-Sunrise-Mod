@@ -9,6 +9,13 @@ Draft port of the scythe to Sunrise native format. Compiles against SDK 814d486 
 - `assets/scythe/lang/en_us.json`: English name.
 - Layout checked against Sunrise SDK 814d486 `docs/modding/src/how-to/content-mods.md` (items in `data/<id>/sunrise/item/`, models and textures under `assets/<id>/`).
 
+## Skill wheel (crouch + right-click with the scythe)
+- Client: crouch + right-click with the Withering Scythe toggles a radial wheel over the HUD. While it is open the pointer is freed (`set_mouse_grabbed(false)`); left-click picks the slice under the cursor and closes the wheel, right-click closes it without picking. Either way the mouse is grabbed again and the click is cancelled in `mouse_button_pre`.
+- The wheel is drawn in `render_gui_post`: five slices (`SLICE_COLORS`, highlighted when hovered, `SLICE_ACTIVE_COLORS` for the picked skill) around an open book in the middle (two pages, a dark violet cover and a spine), with a description panel for the hovered skill.
+- Slices, clockwise from the top: **CHAIN** (the chain pull), **DEATH SLASH**, **DEATH ANGEL WINGS**, **EMPTY** (fourth skill not designed yet), **SACRIFICIAL** (20 minute cooldown).
+- Server: a right-click while the shift key / sneak flag is down does nothing, so crouch + right-click never casts the chain.
+- Only the chain skill is implemented; the picked skill is stored in `State.active_skill` and the other three are names and descriptions on the wheel for now.
+
 ## Chain pull (right-click with the Withering Scythe)
 - Server-side `right_click_item` hook. Only fires when the held stack is `scythe:withering_scythe`.
 - Finds the nearest living non-player mob within 16 blocks and inside a 30-degree cone ahead of the player's look direction.
@@ -43,16 +50,19 @@ Draft port of the scythe to Sunrise native format. Compiles against SDK 814d486 
 - The Orbital Laser sounds were removed from the plan. They are not withering sounds.
 
 ## Not done
-- **Other abilities.** The Withering Scythe's minion and other abilities are Java code in ScytheMod and are not ported.
+- **Other skills.** Death Slash, Death Angel Wings and Sacrificial are only names and descriptions on the wheel so far.
+- **Minion abilities.** The Withering Scythe's minion and other abilities are Java code in ScytheMod and are not ported.
 - **Melee crits.** The `critical_hit` hook gets no host handle and no attacker or target id, so the crit burst and crit cut need another hook (`hurt_enemy` or `attack_entity`). `critical_hit` is registered as a no-op.
 - **P-key chain pull.** The SDK's key hooks are client-side. Right-click is used instead; no custom key binding or client-to-server message is written.
 - **Build.** The real build is done by the GitHub Actions `Build SMOD` workflow. Needs Rust 1.95 or newer.
 
 ## Hook signatures checked (SDK 814d486, `crates/sunrise-mod-vocab/src/hooks/`)
+- `right_click_item(&self, host: HostSide<'_>, event: &mut RightClickItemEvent<'_>) -> Flow`, both sides.
+- `mouse_button_pre(&self, host: &mut dyn ClientHost, event: &mut MouseButtonPreEvent) -> Flow`, client.
+- `render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>)`, client.
+- `level_tick_post(&self, host: HostSide<'_>, event: &mut LevelTickPostEvent)`, both sides.
+- `submit_custom_geometry(&self, host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>)`, client.
 - `critical_hit(target_kind, vanilla_critical, critical: &mut bool, damage_multiplier: &mut f32)`, flat, both sides.
-- `right_click_item(&self, host: HostSide, event: &mut RightClickItemEvent) -> Flow`, both sides; `RightClickItemEvent { click: RightClick { player, stack, .. } }`. Fires once per right-click (no held state), so the hold combo is driven by repeated right-clicks with a 12-tick grace window.
-- `level_tick_post(&self, host: HostSide, event: &mut LevelTickPostEvent)`, both sides.
-- `submit_custom_geometry(&self, host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>)`, client; `event.view: WorldRenderView` (`game_time`, `camera_forward()`, `camera_left()`, `camera_up()`), `event.draw.lines(&[WorldLine])`, `event.draw.quads(&[WorldQuad])`.
 - `attack_entity(entity, kind, pos, canceled: &mut bool)`, server, cancelable.
 - `hurt_enemy(stack, entity, kind)`, server, listen only.
 - `input_key(...)`, client, listen only.
