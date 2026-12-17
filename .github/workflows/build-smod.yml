@@ -27,6 +27,19 @@ jobs:
             git push
           fi
 
+      - name: Apply cooldown settings
+        run: |
+          if grep -q "SET_CHAIN_CD" src/lib.rs; then
+            echo "cooldown settings already applied"
+            exit 0
+          fi
+          python3 .github/scripts/apply_cooldown_settings.py
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Add editable cooldown settings (Options > Mods)"
+          git push
+
       - name: Install Rust 1.95
         run: |
           rustup toolchain install 1.95 --profile minimal
