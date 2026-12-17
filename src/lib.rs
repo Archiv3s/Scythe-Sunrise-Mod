@@ -5,7 +5,13 @@
 //! portal that opened for it. Each cast opens a seal at a random spot within
 //! 3.6 blocks of the player, the seal's plane turns on any axis to face the
 //! target, and the pull lasts up to 40 ticks (2 seconds). At most three seals
-//! can be live at once and every cast starts a 12-second cooldown.
+//! can be live at once; the 12-second cooldown starts once the last seal of
+//! the sequence closes.
+//!
+//! A recast before the first seal's 2 seconds run out is a hold combo: the mob
+//! the first seal caught is locked where it stands, the extra seals open on a
+//! ring around that locked mob instead of near the player, and the lock (the
+//! mob pinned at its anchor) lasts as long as right-clicks keep repeating.
 //!
 //! Effects are drawn by the client as engine world geometry (unlit lines and
 //! quads submitted from `submit_custom_geometry`), not vanilla particles, so
@@ -44,8 +50,16 @@ const CHAIN_STOP_DISTANCE: f64 = 1.5;
 const PULL_SPEED_MAX: f64 = 0.8;
 /// Most seals that can be live at once.
 const MAX_ACTIVE_PULLS: usize = 3;
-/// Cooldown after a cast, in ticks (12 seconds).
+/// Cooldown after a sequence ends, in ticks (12 seconds).
 const COOLDOWN_TICKS: i64 = 240;
+/// Ticks without a right-click before a hold lock lets go.
+const LOCK_HOLD_GRACE_TICKS: i32 = 12;
+/// Nearest distance a combo seal can open around the locked enemy, in blocks.
+const LOCK_SEAL_RING_MIN: f64 = 1.1;
+/// Farthest distance a combo seal can open around the locked enemy, in blocks.
+const LOCK_SEAL_RING_MAX: f64 = 1.8;
+/// How close a locked mob is pinned to its lock anchor, in blocks.
+const LOCK_ANCHOR_STOP: f64 = 0.35;
 /// Sound played when the chain fires.
 const CHAIN_SOUND_START: &str = "minecraft:block.chain.break";
 /// Sound played when the chain reaches the mob.
@@ -86,6 +100,25 @@ struct Pull {
     target: EntityRef,
     ticks_left: i32,
     center: [f64; 3],
+    locked: bool,
+}
+
+/// Server-side hold lock: the mob `target` is pinned at `anchor` while
+/// right-clicks keep refreshing `hold_left`.
+#[derive(Clone, Copy)]
+struct Lock {
+    owner: EntityRef,
+    target: EntityRef,
+    anchor: [f64; 3],
+    hold_left: i32,
+}
+
+/// Client-side mirror of the hold lock. `until` is a `game_time` tick.
+#[derive(Clone, Copy)]
+struct ClientLock {
+    target: EntityRef,
+    until: i64,
+    anchor: [f64; 3],
 }
 
 /// The client's copy of one chain effect, started by its own right-click.
@@ -100,7 +133,9 @@ struct ClientFx {
 
 struct State {
     pulls: Vec<Pull>,
+    lock: Option<Lock>,
     fx: Vec<ClientFx>,
+    client_lock: Option<ClientLock>,
     casts: u64,
     cooldown_ticks: i64,
     client_now: i64,
@@ -110,7 +145,9 @@ struct State {
 const fn new_state() -> State {
     State {
         pulls: Vec::new(),
+        lock: None,
         fx: Vec::new(),
+        client_lock: None,
         casts: 0,
         cooldown_ticks: 0,
         client_now: 0,
@@ -246,6 +283,20 @@ fn spawn_center(seed: u64, feet: [f64; 3]) -> [f64; 3] {
     let cy = (feet[1] + SEAL_SPAWN_CENTER_Y + dir[1] * r).max(feet[1] + SEAL_SPAWN_FLOOR);
     let cz = feet[2] + dir[2] * r;
     [cx, cy, cz]
+}
+
+/// Where a combo seal opens around the locked enemy: a random spot on a ring
+/// `LOCK_SEAL_RING_MIN..LOCK_SEAL_RING_MAX` blocks around the mob's chest, at a
+/// slightly random height. `target_feet` is the mob's feet position.
+fn combo_center(seed: u64, target_feet: [f64; 3]) -> [f64; 3] {
+    let a = frac(mix(seed ^ 0x5555)) * TAU;
+    let r = LOCK_SEAL_RING_MIN + (LOCK_SEAL_RING_MAX - LOCK_SEAL_RING_MIN) * frac(mix(seed ^ 0x6666));
+    let y = (frac(mix(seed ^ 0x7777)) - 0.5) * 0.8;
+    [
+        target_feet[0] + a.cos() * r,
+        target_feet[1] + 1.0 + y,
+        target_feet[2] + a.sin() * r,
+    ]
 }
 
 // --- geometry helpers ---
@@ -610,7 +661,9 @@ impl Hooks for Mod {
     }
 
     /// Right-click with the Withering Scythe: chain the nearest mob in the cone ahead.
-    /// Up to three seals live at once; every successful cast starts a 12 s cooldown.
+    /// A recast before the first seal's 2 seconds run out locks the mob and opens
+    /// another seal around it. At most three seals live at once; the 12 s cooldown
+    /// starts once the last seal of the sequence closes.
     fn right_click_item(&self, host: HostSide<'_>, event: &mut RightClickItemEvent<'_>) -> Flow {
         match host {
             HostSide::Server(server) => {
@@ -627,31 +680,125 @@ impl Hooks for Mod {
                     return Flow::Continue;
                 };
                 let look = look_vector(&rot);
-                let Some(target) = server_chain_target(host, me, eye, look) else {
-                    return Flow::Continue;
-                };
                 let Some(feet) = me.position(host) else {
                     return Flow::Continue;
                 };
-                let sound_pos = target.position(host);
-                let level = me.level(host);
-                {
-                    let mut state = lock();
-                    if state.pulls.len() >= MAX_ACTIVE_PULLS || state.cooldown_ticks > 0 {
+
+                let mut sound_at: Option<[f64; 3]> = None;
+                let mut state = lock();
+
+                // 1. Hold: the target is already locked. Refresh the hold and, if
+                //    the seal limit has not been reached, open another seal around it.
+                if let Some(lk) = state.lock {
+                    if lk.target.is_alive(host) != Some(true) {
+                        state.lock = None;
+                    } else if lk.owner == me {
+                        if let Some(l) = state.lock.as_mut() {
+                            l.hold_left = LOCK_HOLD_GRACE_TICKS;
+                        }
+                        if state.pulls.len() < MAX_ACTIVE_PULLS {
+                            state.casts = state.casts.wrapping_add(1);
+                            let seed = seed_for(state.casts, eye, feet);
+                            let tpos = lk.target.position(host).unwrap_or(lk.anchor);
+                            let center = combo_center(seed, tpos);
+                            state.pulls.push(Pull {
+                                owner_entity: me,
+                                target: lk.target,
+                                ticks_left: 0,
+                                center,
+                                locked: true,
+                            });
+                            sound_at = Some(tpos);
+                        }
+                        drop(state);
+                        if let (Some(level), Some(pos)) = (me.level(host), sound_at) {
+                            let _ = level.play_sound(
+                                server,
+                                CHAIN_SOUND_START,
+                                pos,
+                                SoundSource::Players,
+                                1.0,
+                                1.2,
+                                None,
+                            );
+                        }
                         return Flow::Continue;
                     }
-                    state.casts = state.casts.wrapping_add(1);
-                    let nonce = state.casts;
-                    state.cooldown_ticks = COOLDOWN_TICKS;
-                    let center = spawn_center(seed_for(nonce, eye, feet), feet);
-                    state.pulls.push(Pull {
-                        owner_entity: me,
-                        target,
-                        ticks_left: CHAIN_HOLD_TICKS,
-                        center,
-                    });
                 }
-                if let (Some(level), Some(pos)) = (level, sound_pos) {
+
+                // 2. Recast before the first seal's 2 seconds run out: lock the mob
+                //    where it stands and open a seal on a ring around it.
+                let live: Option<(EntityRef, [f64; 3])> = state
+                    .pulls
+                    .iter()
+                    .find(|p| {
+                        p.owner_entity == me
+                            && !p.locked
+                            && p.ticks_left > CLOSE_TICKS as i32
+                            && p.target.is_alive(host) == Some(true)
+                    })
+                    .map(|p| (p.target, p.center));
+                if let Some((target, first_center)) = live {
+                    let anchor = target.position(host).unwrap_or(first_center);
+                    state.lock = Some(Lock {
+                        owner: me,
+                        target,
+                        anchor,
+                        hold_left: LOCK_HOLD_GRACE_TICKS,
+                    });
+                    for p in state.pulls.iter_mut() {
+                        if p.owner_entity == me && p.target == target {
+                            p.locked = true;
+                        }
+                    }
+                    if state.pulls.len() < MAX_ACTIVE_PULLS {
+                        state.casts = state.casts.wrapping_add(1);
+                        let seed = seed_for(state.casts, eye, feet);
+                        let center = combo_center(seed, anchor);
+                        state.pulls.push(Pull {
+                            owner_entity: me,
+                            target,
+                            ticks_left: 0,
+                            center,
+                            locked: true,
+                        });
+                        sound_at = Some(anchor);
+                    }
+                    drop(state);
+                    if let (Some(level), Some(pos)) = (me.level(host), sound_at) {
+                        let _ = level.play_sound(
+                            server,
+                            CHAIN_SOUND_START,
+                            pos,
+                            SoundSource::Players,
+                            1.0,
+                            1.2,
+                            None,
+                        );
+                    }
+                    return Flow::Continue;
+                }
+
+                // 3. Normal single cast: cooldown and limit apply.
+                if state.cooldown_ticks > 0 || state.pulls.len() >= MAX_ACTIVE_PULLS {
+                    return Flow::Continue;
+                }
+                let Some(target) = server_chain_target(host, me, eye, look) else {
+                    return Flow::Continue;
+                };
+                sound_at = target.position(host);
+                state.casts = state.casts.wrapping_add(1);
+                let seed = seed_for(state.casts, eye, feet);
+                let center = spawn_center(seed, feet);
+                state.pulls.push(Pull {
+                    owner_entity: me,
+                    target,
+                    ticks_left: CHAIN_HOLD_TICKS,
+                    center,
+                    locked: false,
+                });
+                drop(state);
+                if let (Some(level), Some(pos)) = (me.level(host), sound_at) {
                     let _ = level.play_sound(
                         server,
                         CHAIN_SOUND_START,
@@ -676,20 +823,79 @@ impl Hooks for Mod {
                     return Flow::Continue;
                 };
                 let look = look_vector(&rot);
-                let Some(target) = client_chain_target(host, me, eye, look) else {
-                    return Flow::Continue;
-                };
                 let Some(feet) = me.position(host) else {
                     return Flow::Continue;
                 };
                 let mut state = lock();
-                if state.fx.len() >= MAX_ACTIVE_PULLS || state.client_now < state.client_cooldown_until {
+                let now = state.client_now;
+
+                // 1. Hold: refresh the lock and open another seal around the enemy.
+                if let Some(lk) = state.client_lock {
+                    if now > lk.until || lk.target.is_alive(host) != Some(true) {
+                        state.client_lock = None;
+                    } else {
+                        if let Some(l) = state.client_lock.as_mut() {
+                            l.until = now + LOCK_HOLD_GRACE_TICKS as i64;
+                        }
+                        if state.fx.len() < MAX_ACTIVE_PULLS {
+                            state.casts = state.casts.wrapping_add(1);
+                            let seed = seed_for(state.casts, eye, feet);
+                            let tpos = lk.target.position(host).unwrap_or(lk.anchor);
+                            let center = combo_center(seed, tpos);
+                            let phase = frac(mix(seed ^ 0x3333)) * TAU;
+                            state.fx.push(ClientFx {
+                                target: lk.target,
+                                start_time: None,
+                                center,
+                                close_time: None,
+                                last_target: None,
+                                phase,
+                            });
+                        }
+                        return Flow::Continue;
+                    }
+                }
+
+                // 2. Recast before the first seal's 2 seconds run out: lock the
+                //    target and open a seal on a ring around it.
+                let live: Option<(EntityRef, [f64; 3])> = state
+                    .fx
+                    .iter()
+                    .find(|fx| fx.close_time.is_none() && fx.target.is_alive(host) == Some(true))
+                    .map(|fx| (fx.target, fx.center));
+                if let Some((target, first_center)) = live {
+                    let anchor = target.position(host).unwrap_or(first_center);
+                    state.client_lock = Some(ClientLock {
+                        target,
+                        until: now + LOCK_HOLD_GRACE_TICKS as i64,
+                        anchor,
+                    });
+                    if state.fx.len() < MAX_ACTIVE_PULLS {
+                        state.casts = state.casts.wrapping_add(1);
+                        let seed = seed_for(state.casts, eye, feet);
+                        let center = combo_center(seed, anchor);
+                        let phase = frac(mix(seed ^ 0x3333)) * TAU;
+                        state.fx.push(ClientFx {
+                            target,
+                            start_time: None,
+                            center,
+                            close_time: None,
+                            last_target: None,
+                            phase,
+                        });
+                    }
                     return Flow::Continue;
                 }
+
+                // 3. Normal single cast: cooldown and limit apply.
+                if state.fx.len() >= MAX_ACTIVE_PULLS || now < state.client_cooldown_until {
+                    return Flow::Continue;
+                }
+                let Some(target) = client_chain_target(host, me, eye, look) else {
+                    return Flow::Continue;
+                };
                 state.casts = state.casts.wrapping_add(1);
-                let nonce = state.casts;
-                state.client_cooldown_until = state.client_now + COOLDOWN_TICKS;
-                let seed = seed_for(nonce, eye, feet);
+                let seed = seed_for(state.casts, eye, feet);
                 let center = spawn_center(seed, feet);
                 let phase = frac(mix(seed ^ 0x3333)) * TAU;
                 state.fx.push(ClientFx {
@@ -705,31 +911,53 @@ impl Hooks for Mod {
         }
     }
 
-    /// Each server level tick: tick the cooldown and pull every held mob toward
-    /// the seal that caught it.
+    /// Each server level tick: tick the cooldown, tick the hold lock, and move
+    /// every held mob (pinned to its lock anchor while locked, otherwise pulled
+    /// toward the seal that caught it).
     fn level_tick_post(&self, host: HostSide<'_>, event: &mut LevelTickPostEvent) {
         let _ = event;
         let HostSide::Server(server) = host else {
             return;
         };
+        let h: &dyn Host = &*server;
         let mut state = lock();
         if state.cooldown_ticks > 0 {
             state.cooldown_ticks -= 1;
         }
+        // Hold lock: let go once right-clicks stop arriving for the grace time,
+        // or when the locked mob dies. The released seals close over CLOSE_TICKS.
+        if let Some(lk) = state.lock {
+            let alive = lk.target.is_alive(h) == Some(true);
+            if !alive || lk.hold_left <= 1 {
+                state.lock = None;
+                for p in state.pulls.iter_mut() {
+                    if p.locked {
+                        p.locked = false;
+                        p.ticks_left = CLOSE_TICKS as i32;
+                    }
+                }
+            } else if let Some(l) = state.lock.as_mut() {
+                l.hold_left -= 1;
+            }
+        }
+        let lock_now = state.lock;
+        let had_pulls = !state.pulls.is_empty();
         let mut pulls = std::mem::take(&mut state.pulls);
         let mut i = 0usize;
         while i < pulls.len() {
-            pulls[i].ticks_left -= 1;
+            let locked = pulls[i].locked;
+            if !locked {
+                pulls[i].ticks_left -= 1;
+            }
             let ticks_left = pulls[i].ticks_left;
             let target = pulls[i].target;
             let owner_entity = pulls[i].owner_entity;
             let center = pulls[i].center;
-            let mut keep = ticks_left > 0;
+            let mut keep = locked || ticks_left > 0;
             let mut pos_cur: Option<[f64; 3]> = None;
             if keep {
-                let host: &dyn Host = &*server;
-                if target.is_alive(host) == Some(true) && owner_entity.eye_position(host).is_some() {
-                    match target.position(host) {
+                if target.is_alive(h) == Some(true) && owner_entity.eye_position(h).is_some() {
+                    match target.position(h) {
                         Some(p) => pos_cur = Some(p),
                         None => keep = false,
                     }
@@ -739,35 +967,51 @@ impl Hooks for Mod {
             }
             if keep {
                 if let Some(pos) = pos_cur {
-                    let dx = center[0] - pos[0];
-                    let dy = center[1] - pos[1];
-                    let dz = center[2] - pos[2];
-                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                    if dist <= CHAIN_STOP_DISTANCE {
-                        let level = {
-                            let host: &dyn Host = &*server;
-                            target.level(host)
-                        };
-                        if let Some(level) = level {
-                            let _ = level.play_sound(
-                                server,
-                                CHAIN_SOUND_HIT,
-                                pos,
-                                SoundSource::Players,
-                                1.0,
-                                1.0,
-                                None,
-                            );
+                    if locked {
+                        // Hold: pin the mob at the lock anchor.
+                        if let Some(lk) = lock_now {
+                            let dx = lk.anchor[0] - pos[0];
+                            let dy = lk.anchor[1] - pos[1];
+                            let dz = lk.anchor[2] - pos[2];
+                            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                            let velocity = if dist <= LOCK_ANCHOR_STOP {
+                                [0.0, 0.0, 0.0]
+                            } else {
+                                let inv = 1.0 / dist;
+                                let speed = (dist * 0.25).clamp(0.05, PULL_SPEED_MAX);
+                                [dx * inv * speed, dy * inv * speed, dz * inv * speed]
+                            };
+                            let _ = target.set_delta_movement(server, velocity);
+                            let _ = target.sync_velocity(server);
                         }
-                        keep = false;
-                    } else if dist <= 0.0 || dist > CHAIN_RANGE * 2.0 + 8.0 {
-                        keep = false;
                     } else {
-                        let inv = 1.0 / dist;
-                        let speed = (dist * 0.08).clamp(0.05, PULL_SPEED_MAX);
-                        let velocity = [dx * inv * speed, dy * inv * speed, dz * inv * speed];
-                        let _ = target.set_delta_movement(server, velocity);
-                        let _ = target.sync_velocity(server);
+                        let dx = center[0] - pos[0];
+                        let dy = center[1] - pos[1];
+                        let dz = center[2] - pos[2];
+                        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                        if dist <= CHAIN_STOP_DISTANCE {
+                            let level = target.level(h);
+                            if let Some(level) = level {
+                                let _ = level.play_sound(
+                                    server,
+                                    CHAIN_SOUND_HIT,
+                                    pos,
+                                    SoundSource::Players,
+                                    1.0,
+                                    1.0,
+                                    None,
+                                );
+                            }
+                            keep = false;
+                        } else if dist <= 0.0 || dist > CHAIN_RANGE * 2.0 + 8.0 {
+                            keep = false;
+                        } else {
+                            let inv = 1.0 / dist;
+                            let speed = (dist * 0.08).clamp(0.05, PULL_SPEED_MAX);
+                            let velocity = [dx * inv * speed, dy * inv * speed, dz * inv * speed];
+                            let _ = target.set_delta_movement(server, velocity);
+                            let _ = target.sync_velocity(server);
+                        }
                     }
                 }
             }
@@ -778,6 +1022,10 @@ impl Hooks for Mod {
             }
         }
         state.pulls = pulls;
+        // Cooldown starts once the last seal of the sequence has closed.
+        if had_pulls && state.pulls.is_empty() && state.cooldown_ticks <= 0 {
+            state.cooldown_ticks = COOLDOWN_TICKS;
+        }
     }
 
     /// Each client frame: draw every live seal portal and its chain links.
@@ -807,6 +1055,8 @@ impl Hooks for Mod {
         let mut draws: Vec<FxDraw> = Vec::new();
         {
             let mut state = lock();
+            let had_fx = !state.fx.is_empty();
+            let lock_until: Option<(EntityRef, i64)> = state.client_lock.map(|lk| (lk.target, lk.until));
             state.fx.retain_mut(|fx| {
                 let start = *fx.start_time.get_or_insert(game_time);
                 let age = game_time - start;
@@ -815,18 +1065,22 @@ impl Hooks for Mod {
                     fx.last_target = Some(tp);
                 }
                 if fx.close_time.is_none() {
-                    let dead = fx.target.is_alive(h) != Some(true);
-                    let close = match target_pos {
-                        Some(tp) => {
-                            let dx = tp[0] - fx.center[0];
-                            let dy = tp[1] - fx.center[1];
-                            let dz = tp[2] - fx.center[2];
-                            (dx * dx + dy * dy + dz * dz).sqrt() <= CHAIN_STOP_DISTANCE
+                    let locked = lock_until
+                        .map_or(false, |(t, until)| t == fx.target && game_time <= until);
+                    if !locked {
+                        let dead = fx.target.is_alive(h) != Some(true);
+                        let close = match target_pos {
+                            Some(tp) => {
+                                let dx = tp[0] - fx.center[0];
+                                let dy = tp[1] - fx.center[1];
+                                let dz = tp[2] - fx.center[2];
+                                (dx * dx + dy * dy + dz * dz).sqrt() <= CHAIN_STOP_DISTANCE
+                            }
+                            None => true,
+                        };
+                        if dead || close || age >= CHAIN_HOLD_TICKS as i64 - CLOSE_TICKS {
+                            fx.close_time = Some(game_time);
                         }
-                        None => true,
-                    };
-                    if dead || close || age >= CHAIN_HOLD_TICKS as i64 - CLOSE_TICKS {
-                        fx.close_time = Some(game_time);
                     }
                 }
                 let close_age = fx.close_time.map(|ct| game_time - ct);
@@ -842,6 +1096,15 @@ impl Hooks for Mod {
                 });
                 true
             });
+            if let Some(lk) = state.client_lock {
+                if game_time > lk.until {
+                    state.client_lock = None;
+                }
+            }
+            // Cooldown starts once every seal of the sequence has finished closing.
+            if had_fx && state.fx.is_empty() {
+                state.client_cooldown_until = game_time + COOLDOWN_TICKS;
+            }
         }
         if draws.is_empty() {
             return;
