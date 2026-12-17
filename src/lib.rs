@@ -13,6 +13,12 @@
 //! ring around that locked mob instead of near the player, and the lock (the
 //! mob pinned at its anchor) lasts as long as right-clicks keep repeating.
 //!
+//! Crouch + right-click with the scythe opens the skill wheel on the client:
+//! five slices around an open book in the middle, with the hovered skill's
+//! description on the side. The pointer is freed while the wheel is open;
+//! left-click picks the slice under the cursor and closes the wheel,
+//! right-click just closes it. While crouching, right-click does not cast.
+//!
 //! Effects are drawn by the client as engine world geometry (unlit lines and
 //! quads submitted from `submit_custom_geometry`), not vanilla particles, so
 //! a launcher's low-performance particle setting does not cull them:
@@ -28,13 +34,15 @@
 //!   straightens when it attaches, and retracts back into the seal as the
 //!   seal shrinks and fades once the chain ends.
 
+use std::f32::consts::{FRAC_PI_2 as HALF_PI32, TAU as TAU32};
 use std::f64::consts::TAU;
 use std::ops::ControlFlow;
 use std::sync::Mutex;
 
 use mod_api::{
     ClientHost, CriticalHitEvent, EntityRef, Flow, Host, HostSide, Hooks, LevelTickPostEvent,
-    RightClickItemEvent, SoundSource, SubmitCustomGeometryEvent, WorldDepth, WorldLine, WorldQuad,
+    MouseButtonPreEvent, RenderGuiPostEvent, RightClickItemEvent, SoundSource,
+    SubmitCustomGeometryEvent, WorldDepth, WorldLine, WorldQuad,
 };
 
 const ITEM_ID: &str = "scythe:withering_scythe";
@@ -95,6 +103,58 @@ const SEAL_SPIN: f64 = 0.035;
 /// Ticks the portal takes to close (shrink, fade, chain retract) at the end.
 const CLOSE_TICKS: i64 = 8;
 
+// --- skill wheel ---
+
+/// Slots on the skill wheel.
+const SKILL_COUNT: usize = 5;
+/// Names shown on the wheel slices.
+const SKILL_NAMES: [&str; SKILL_COUNT] = [
+    "CHAIN",
+    "DEATH SLASH",
+    "DEATH ANGEL WINGS",
+    "EMPTY",
+    "SACRIFICIAL",
+];
+/// Lines shown in the side panel for the hovered skill.
+const SKILL_DESCS: [&[&str]; SKILL_COUNT] = [
+    &[
+        "Chains the nearest mob in range.",
+        "Recast within 2s to lock it in place",
+        "and open more seals around it.",
+    ],
+    &["A black slash that leaves a", "dark trail as it moves."],
+    &["Black wings unfold from your back.", "They flap while you fly."],
+    &["Nothing here yet."],
+    &[
+        "Purple-black circle under your feet",
+        "grows to 50 blocks. Three pillars,",
+        "black sky, purple lightning.",
+        "Chains take the souls of everything",
+        "within 120 blocks. 20 min cooldown.",
+    ],
+];
+const SLICE_COLORS: [u32; SKILL_COUNT] = [
+    0xFF3A_2A5C,
+    0xFF4A_1F66,
+    0xFF24_1A3A,
+    0xFF1C_1C24,
+    0xFF5A_2A8C,
+];
+const SLICE_ACTIVE_COLORS: [u32; SKILL_COUNT] = [
+    0xFF5A_44A0,
+    0xFF6A_2F90,
+    0xFF3A_2D5A,
+    0xFF2C_2C38,
+    0xFF7A_3AB8,
+];
+const SLICE_HOVER_COLORS: [u32; SKILL_COUNT] = [
+    0xFF7A_5FE0,
+    0xFF8A_4FD0,
+    0xFF5A_4A8A,
+    0xFF44_4458,
+    0xFFA0_60F0,
+];
+
 struct Pull {
     owner_entity: EntityRef,
     target: EntityRef,
@@ -143,6 +203,13 @@ struct State {
     cooldown_ticks: i64,
     client_now: i64,
     client_cooldown_until: i64,
+    /// Skill wheel (client): open flag, hovered slice, picked skill.
+    wheel_open: bool,
+    wheel_hover: usize,
+    active_skill: usize,
+    /// Last drawn wheel centre and radius in GUI pixels, for hit testing.
+    wheel_center: [f32; 2],
+    wheel_radius: f32,
 }
 
 const fn new_state() -> State {
@@ -155,6 +222,11 @@ const fn new_state() -> State {
         cooldown_ticks: 0,
         client_now: 0,
         client_cooldown_until: -1_000_000,
+        wheel_open: false,
+        wheel_hover: 0,
+        active_skill: 0,
+        wheel_center: [0.0, 0.0],
+        wheel_radius: 0.0,
     }
 }
 
@@ -162,6 +234,28 @@ static STATE: Mutex<State> = Mutex::new(new_state());
 
 fn lock() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Which wheel slice a GUI-space cursor point is over, if any. Slice 0 starts at
+/// the top and the slices run clockwise. The middle (where the book is) is dead.
+fn wheel_pick(center: [f32; 2], radius: f32, cursor: [f32; 2]) -> Option<usize> {
+    let dx = cursor[0] - center[0];
+    let dy = cursor[1] - center[1];
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist < radius * 0.42 || dist > radius * 1.04 {
+        return None;
+    }
+    let step = TAU32 / SKILL_COUNT as f32;
+    let a = dy.atan2(dx);
+    let mut rel = a + HALF_PI32;
+    while rel < 0.0 {
+        rel += TAU32;
+    }
+    while rel >= TAU32 {
+        rel -= TAU32;
+    }
+    let idx = (rel / step) as usize;
+    Some(idx.min(SKILL_COUNT - 1))
 }
 
 /// Vanilla look vector from yaw and pitch (degrees).
@@ -666,7 +760,8 @@ impl Hooks for Mod {
     /// Right-click with the Withering Scythe: chain the nearest mob in the cone ahead.
     /// A recast before the first seal's 2 seconds run out locks the mob and opens
     /// another seal around it. At most three seals live at once; the 12 s cooldown
-    /// starts once the last seal of the sequence closes.
+    /// starts once the last seal of the sequence closes. Crouch + right-click opens
+    /// the skill wheel on the client and does not cast.
     fn right_click_item(&self, host: HostSide<'_>, event: &mut RightClickItemEvent<'_>) -> Flow {
         match host {
             HostSide::Server(server) => {
@@ -679,6 +774,10 @@ impl Hooks for Mod {
                     return Flow::Continue;
                 };
                 let me = player.entity();
+                if me.is_shift_key_down(host) == Some(true) {
+                    // Crouch + right-click opens the client's skill wheel.
+                    return Flow::Continue;
+                }
                 let (Some(eye), Some(rot)) = (me.eye_position(host), me.rotation(host)) else {
                     return Flow::Continue;
                 };
@@ -826,6 +925,28 @@ impl Hooks for Mod {
                 let Some(me) = client.camera_entity() else {
                     return Flow::Continue;
                 };
+                // Crouch + right-click: toggle the skill wheel and free the pointer
+                // while it is open. No chain is cast.
+                if me.is_shift_key_down(host) == Some(true) {
+                    let now_open = {
+                        let mut state = lock();
+                        state.wheel_open = !state.wheel_open;
+                        state.wheel_hover = state.active_skill;
+                        state.wheel_open
+                    };
+                    client.set_mouse_grabbed(!now_open);
+                    return Flow::Continue;
+                }
+                // Any other right-click while the wheel is open just closes it.
+                {
+                    let mut state = lock();
+                    if state.wheel_open {
+                        state.wheel_open = false;
+                        drop(state);
+                        client.set_mouse_grabbed(true);
+                        return Flow::Continue;
+                    }
+                }
                 let (Some(eye), Some(rot)) = (me.eye_position(host), me.rotation(host)) else {
                     return Flow::Continue;
                 };
@@ -915,6 +1036,167 @@ impl Hooks for Mod {
                 });
                 Flow::Continue
             }
+        }
+    }
+
+    /// While the skill wheel is open the pointer is free: left-click picks the
+    /// slice under the cursor, right-click closes the wheel. Either way the
+    /// mouse is grabbed again and the click is not passed on.
+    fn mouse_button_pre(&self, host: &mut dyn ClientHost, event: &mut MouseButtonPreEvent) -> Flow {
+        let (open, center, radius) = {
+            let state = lock();
+            (state.wheel_open, state.wheel_center, state.wheel_radius)
+        };
+        if !open {
+            return Flow::Continue;
+        }
+        if event.pressed {
+            if event.button == 0 {
+                if let Some(idx) = wheel_pick(center, radius, host.cursor()) {
+                    let mut state = lock();
+                    state.active_skill = idx;
+                    state.wheel_open = false;
+                } else {
+                    lock().wheel_open = false;
+                }
+            } else if event.button == 1 {
+                lock().wheel_open = false;
+            }
+            host.set_mouse_grabbed(true);
+        }
+        Flow::Cancel
+    }
+
+    /// Draw the skill wheel over the HUD while it is open: five slices around
+    /// an open book in the middle, and the hovered skill's description on the side.
+    fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
+        let (open, active) = {
+            let state = lock();
+            (state.wheel_open, state.active_skill)
+        };
+        if !open {
+            return;
+        }
+        let draw = &mut *event.draw;
+        let [w, h] = draw.size();
+        let cx = w * 0.5;
+        let cy = h * 0.5;
+        let r = (w.min(h) * 0.34).clamp(70.0, 150.0);
+        let center = [cx, cy];
+        let hover = wheel_pick(center, r, host.cursor()).unwrap_or(active.min(SKILL_COUNT - 1));
+        {
+            let mut state = lock();
+            state.wheel_center = center;
+            state.wheel_radius = r;
+            state.wheel_hover = hover;
+        }
+        let inner = r * 0.46;
+        let step = TAU32 / SKILL_COUNT as f32;
+        for i in 0..SKILL_COUNT {
+            let a0 = -HALF_PI32 + i as f32 * step + 0.025;
+            let a1 = -HALF_PI32 + (i + 1) as f32 * step - 0.025;
+            let (s0, c0) = a0.sin_cos();
+            let (s1, c1) = a1.sin_cos();
+            let p = |rad: f32, s: f32, c: f32| [cx + c * rad, cy + s * rad];
+            let pts = [
+                p(inner, s0, c0),
+                p(r, s0, c0),
+                p(r, s1, c1),
+                p(inner, s1, c1),
+            ];
+            let color = if i == hover {
+                SLICE_HOVER_COLORS[i]
+            } else if i == active {
+                SLICE_ACTIVE_COLORS[i]
+            } else {
+                SLICE_COLORS[i]
+            };
+            draw.quad(pts, color);
+            let mid = (a0 + a1) * 0.5;
+            let (sm, cm) = mid.sin_cos();
+            let lr = (inner + r) * 0.5;
+            let label = SKILL_NAMES[i];
+            let tw = draw.text_width(label) * 0.5;
+            draw.text_scaled(
+                label,
+                [cx + cm * lr - tw * 0.5, cy + sm * lr - 4.0],
+                0.5,
+                0xFFF3_EAFF,
+                true,
+            );
+        }
+        // Dark plate and the open book in the middle of the wheel.
+        draw.fill(
+            [cx - inner, cy - inner, inner * 2.0, inner * 2.0],
+            0xE014_0C22,
+        );
+        let bw = inner * 0.86;
+        let bh = inner * 0.62;
+        // Covers.
+        draw.quad(
+            [
+                [cx - bw - 4.0, cy - bh - 3.0],
+                [cx, cy - bh + 5.0],
+                [cx, cy + bh + 7.0],
+                [cx - bw - 4.0, cy + bh + 1.0],
+            ],
+            0xFF2B_1D45,
+        );
+        draw.quad(
+            [
+                [cx + bw + 4.0, cy - bh - 3.0],
+                [cx, cy - bh + 5.0],
+                [cx, cy + bh + 7.0],
+                [cx + bw + 4.0, cy + bh + 1.0],
+            ],
+            0xFF2B_1D45,
+        );
+        // Open pages.
+        draw.quad(
+            [
+                [cx - bw, cy - bh],
+                [cx - 3.0, cy - bh + 8.0],
+                [cx - 3.0, cy + bh + 4.0],
+                [cx - bw, cy + bh - 2.0],
+            ],
+            0xFFF3_EAFF,
+        );
+        draw.quad(
+            [
+                [cx + bw, cy - bh],
+                [cx + 3.0, cy - bh + 8.0],
+                [cx + 3.0, cy + bh + 4.0],
+                [cx + bw, cy + bh - 2.0],
+            ],
+            0xFFF3_EAFF,
+        );
+        // Spine.
+        draw.fill(
+            [cx - 2.0, cy - bh + 7.0, 4.0, bh * 2.0 - 3.0],
+            0xFF7E_57C2,
+        );
+        // Decorative lines of text on the pages.
+        for k in 0..4 {
+            let y = cy - bh + 20.0 + k as f32 * 8.0;
+            draw.fill([cx - bw + 8.0, y, bw - 16.0, 2.0], 0xFF6A_5A8E);
+            draw.fill([cx + 8.0, y, bw - 16.0, 2.0], 0xFF6A_5A8E);
+        }
+        // Description panel for the hovered skill.
+        let pw = 124.0;
+        let ph = 84.0;
+        let panel_right = cx + r + 12.0;
+        let (px, py) = if panel_right + pw <= w - 6.0 {
+            (panel_right, cy - ph * 0.5)
+        } else {
+            (8.0, (cy + r + 8.0).min(h - ph - 6.0))
+        };
+        draw.fill([px, py, pw, ph], 0xC8_100A1E);
+        draw.fill([px, py, pw, 2.0], 0xFFB0_7CFF);
+        draw.text(SKILL_NAMES[hover], [px + 6.0, py + 7.0], 0xFFB0_7CFF, false);
+        let mut ty = py + 21.0;
+        for line in SKILL_DESCS[hover] {
+            draw.text(line, [px + 6.0, ty], 0xFFF3_EAFF, false);
+            ty += 10.0;
         }
     }
 
