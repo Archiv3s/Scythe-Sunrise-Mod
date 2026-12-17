@@ -78,3 +78,10 @@ All skill cooldowns are editable in seconds for testing, under one "Cooldowns (t
 - **Sacrificial cooldown:** 0 to 3600 s, step 5, default 1200 s (20 minutes).
 
 0 means the skill can be used again immediately. Slash, wings and Sacrificial read the setting when cast; the chain cooldown reads it when the cooldown starts. The wheel's COOLDOWN line shows the current values.
+
+## Death Angel Wings (rework)
+
+- Golden feathered wings: each wing is ten feather quads fanning off a curved arm bone (root -> wrist -> tip), with a gold arm line, gold shaft lines and a soft golden glow sheet behind them. Colours: `COLOR_WING` (ivory-gold fill), `COLOR_WING_EDGE` (gold lines), `COLOR_WING_GLOW` (low-alpha gold glow).
+- Wings are anchored on the back from the body's horizontal facing (yaw only). Pitch is ignored, so looking up or down no longer swings the wings through the body.
+- First cast spreads them from the back over 10 ticks; while flying they flap, standing still they sway gently.
+- Casting again starts a fold: over `WINGS_FOLD_TICKS` (10 ticks, 0.5 s) they shrink and fade back into the back, then are removed. Casting while a fold is running starts a fresh spread.

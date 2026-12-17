@@ -143,11 +143,11 @@ const SKILL_DESC_LINES: [&[&str]; SKILL_COUNT] = [
         "in its path for 4 hearts.",
     ],
     &[
-        "Death Angel Wings. Four black wings",
-        "sprout from your back and let you fly.",
-        "They spread out when cast and flap",
-        "while you are flying.",
-        "Cast again to fold them away.",
+        "Death Angel Wings. Golden feathered",
+        "wings spread from your back and let",
+        "you fly. They stay anchored to your",
+        "back and flap while you are flying.",
+        "Cast again to pull them back in.",
     ],
     &["Not learned yet.", "Coming later."],
     &[
@@ -215,8 +215,11 @@ const RITUAL_MAX_TARGETS: usize = 64;
 
 const COLOR_SLASH: u32 = 0xF805_050A;
 const COLOR_SLASH_EDGE: u32 = 0xFF9B_6BFF;
-const COLOR_WING: u32 = 0xE80B_0B14;
-const COLOR_WING_EDGE: u32 = 0xFF3A_2C5A;
+const COLOR_WING: u32 = 0xE8FFF1CC;
+const COLOR_WING_EDGE: u32 = 0xFFFFD978;
+const COLOR_WING_GLOW: u32 = 0x40FFE49A;
+/// Ticks the wings take to fold back into the body when cast again.
+const WINGS_FOLD_TICKS: i64 = 10;
 const COLOR_PILLAR: u32 = 0xD80A_0612;
 const COLOR_PILLAR_GLOW: u32 = 0xFF8B_37BD;
 const COLOR_SOUL: u32 = 0xFFE9_D5FF;
@@ -268,6 +271,8 @@ struct SlashFx {
 
 struct WingsFx {
     start_time: i64,
+    /// When the second cast started pulling the wings back in.
+    fold_time: Option<i64>,
 }
 
 struct RitualFx {
@@ -959,53 +964,108 @@ fn push_slash(
 fn push_wings(
     lines: &mut Vec<WorldLine>,
     quads: &mut Vec<WorldQuad>,
-    pos: [f64; 3],
-    look: [f64; 3],
+    feet: [f64; 3],
+    forward: [f64; 3],
     age: f64,
     flying: bool,
     time: f64,
+    fold: f64,
 ) {
-    let grow = (age / 10.0).min(1.0);
     let up = [0.0, 1.0, 0.0];
-    let right = normalize(cross(look, up));
-    let back = add(add(pos, [0.0, 1.35, 0.0]), scale(look, -0.25));
-    let flap = if flying {
+    let f = normalize([forward[0], 0.0, forward[2]]);
+    let right = normalize(cross(f, up));
+    let spread = ((age / 10.0).min(1.0)) * (1.0 - fold.clamp(0.0, 1.0));
+    if spread <= 0.01 {
+        return;
+    }
+    let alpha = (0.95 * (1.0 - fold * fold)).clamp(0.0, 1.0);
+    let back = [feet[0] - f[0] * 0.24, feet[1] + 1.22, feet[2] - f[2] * 0.24];
+    let flap_ang = if flying {
         (time * 0.45).sin() * 0.55
     } else {
-        (time * 0.08).sin() * 0.12
+        (time * 0.08).sin() * 0.10
     };
+    let (sf, cf) = flap_ang.sin_cos();
     for &s in &[-1.0f64, 1.0] {
-        let r = scale(right, s);
-        let tip_u = add(
-            back,
-            add(scale(r, 2.3 * grow), add(scale(up, (1.1 + 0.8 * flap) * grow), scale(look, -0.4))),
-        );
-        let tip_low = add(
-            back,
-            add(scale(r, 1.9 * grow), add(scale(up, (0.1 + 0.6 * flap) * grow), scale(look, -0.3))),
-        );
-        let sh_top = add(back, scale(up, 0.25 * grow));
-        let sh_bot = add(back, scale(up, -0.4 * grow));
-        let alpha = 0.9;
+        let rs = scale(right, s);
+        // Wing-plane basis: oc = outward, uc = up, both rolled around the
+        // forward axis by the flap so both wings rise and fall together.
+        let oc = add(scale(rs, cf), scale(up, sf));
+        let uc = add(scale(up, cf), scale(rs, -sf));
+        let pt = |a: f64, b: f64, d: f64| -> [f64; 3] {
+            [
+                back[0] + (oc[0] * a + uc[0] * b) * spread - f[0] * d * spread,
+                back[1] + (oc[1] * a + uc[1] * b) * spread - f[1] * d * spread,
+                back[2] + (oc[2] * a + uc[2] * b) * spread - f[2] * d * spread,
+            ]
+        };
+        // Arm curve in wing-local coordinates (a outward, b up): root -> wrist -> tip.
+        let root = [0.06f64, 0.05f64];
+        let wrist = [0.82f64, 0.98f64];
+        let tipc = [1.90f64, 0.72f64];
+        let bez = |t: f64| -> [f64; 2] {
+            let u = 1.0 - t;
+            [
+                u * u * root[0] + 2.0 * u * t * wrist[0] + t * t * tipc[0],
+                u * u * root[1] + 2.0 * u * t * wrist[1] + t * t * tipc[1],
+            ]
+        };
+        // Soft golden glow sheet behind the feathers.
         quads.push(WorldQuad::new(
-            [sh_top, sh_bot, tip_low, tip_u],
-            with_alpha(COLOR_WING, alpha),
+            [
+                pt(0.05, 0.10, 0.02),
+                pt(0.95, 1.08, 0.05),
+                pt(2.25, 0.20, 0.10),
+                pt(0.95, -0.70, 0.05),
+            ],
+            with_alpha(COLOR_WING_GLOW, alpha * 0.55),
             WorldDepth::Tested,
         ));
-        lines.push(WorldLine::new(sh_top, tip_u, with_alpha(COLOR_WING_EDGE, alpha), 2.2, WorldDepth::Tested));
-        lines.push(WorldLine::new(sh_bot, tip_low, with_alpha(COLOR_WING_EDGE, alpha), 2.2, WorldDepth::Tested));
-        lines.push(WorldLine::new(tip_u, tip_low, with_alpha(COLOR_WING_EDGE, alpha), 2.2, WorldDepth::Tested));
-        let tip_d = add(
-            back,
-            add(scale(r, 1.5 * grow), add(scale(up, (-1.5 + 0.5 * flap) * grow), scale(look, -0.2))),
-        );
-        quads.push(WorldQuad::new(
-            [sh_bot, add(sh_bot, scale(up, -0.4)), tip_d, tip_low],
-            with_alpha(COLOR_WING, alpha * 0.85),
-            WorldDepth::Tested,
-        ));
-        lines.push(WorldLine::new(sh_bot, tip_d, with_alpha(COLOR_WING_EDGE, alpha), 2.0, WorldDepth::Tested));
-        lines.push(WorldLine::new(tip_low, tip_d, with_alpha(COLOR_WING_EDGE, alpha), 2.0, WorldDepth::Tested));
+        // Arm bone.
+        let mut prev = pt(root[0], root[1], 0.02);
+        for k in 1..=8 {
+            let t = k as f64 / 8.0;
+            let p2 = bez(t);
+            let cur = pt(p2[0], p2[1], 0.02 + 0.08 * t);
+            lines.push(WorldLine::new(
+                prev,
+                cur,
+                with_alpha(COLOR_WING_EDGE, alpha),
+                3.0,
+                WorldDepth::Tested,
+            ));
+            prev = cur;
+        }
+        // Feathers fanning off the arm: short near the shoulder, long at the tip.
+        let count = 10usize;
+        for i in 0..count {
+            let t = (i as f64 + 0.5) / count as f64;
+            let p2 = bez(t);
+            let theta = -0.10 + 1.25 * t;
+            let (st, ct) = theta.sin_cos();
+            let (da, db) = (st, -ct);
+            let (sa, sb) = (ct, st);
+            let len = 0.55 + 1.05 * t.powf(1.3);
+            let w = 0.13;
+            let d0 = 0.05 + 0.10 * t;
+            quads.push(WorldQuad::new(
+                [
+                    pt(p2[0] - sa * w, p2[1] - sb * w, d0),
+                    pt(p2[0] + sa * w, p2[1] + sb * w, d0),
+                    pt(p2[0] + da * len + sa * w * 0.35, p2[1] + db * len + sb * w * 0.35, d0),
+                    pt(p2[0] + da * len - sa * w * 0.35, p2[1] + db * len - sb * w * 0.35, d0),
+                ],
+                with_alpha(COLOR_WING, alpha),
+                WorldDepth::Tested,
+            ));
+            lines.push(WorldLine::new(
+                pt(p2[0], p2[1], d0),
+                pt(p2[0] + da * len, p2[1] + db * len, d0),
+                with_alpha(COLOR_WING_EDGE, alpha * 0.9),
+                1.6,
+                WorldDepth::Tested,
+            ));
+        }
     }
 }
 
@@ -1301,10 +1361,13 @@ fn client_skill_cast(
         SKILL_WINGS => {
             let mut state = lock();
             state.client_skill_cd[idx] = now + cd;
-            if state.wings.is_some() {
-                state.wings = None;
+            let folding = state.wings.as_ref().map_or(false, |w| w.fold_time.is_some());
+            if state.wings.is_some() && !folding {
+                if let Some(ref mut w) = state.wings {
+                    w.fold_time = Some(now);
+                }
             } else {
-                state.wings = Some(WingsFx { start_time: now });
+                state.wings = Some(WingsFx { start_time: now, fold_time: None });
             }
         }
         SKILL_SACRIFICIAL => {
@@ -2264,18 +2327,35 @@ impl Hooks for Mod {
                 let t = (age / SLASH_LIFE_TICKS as f64).clamp(0.0, 1.0);
                 push_slash(&mut lines, &mut quads, origin, dir, t, 1.0 - t * t);
             }
-            if let Some(ref w) = state.wings {
+            let wings_folded = state
+                .wings
+                .as_ref()
+                .and_then(|w| w.fold_time)
+                .map_or(false, |ft| now - ft >= WINGS_FOLD_TICKS);
+            if wings_folded {
+                state.wings = None;
+            }
+            if let Some(w) = state.wings.as_ref() {
                 let age = (now - w.start_time) as f64;
-                let look = match owner.rotation(h) {
-                    Some(r) => look_vector(&r),
+                // Horizontal body facing only: pitch is ignored so the wings stay
+                // flat on the back instead of swinging through the body.
+                let forward = match owner.rotation(h) {
+                    Some(r) => {
+                        let (sy, cy) = r[0].to_radians().sin_cos();
+                        [-sy as f64, 0.0, cy as f64]
+                    }
                     None => [0.0, 0.0, 1.0],
                 };
                 let flying = host
                     .local_player()
                     .and_then(|p| p.abilities(h))
                     .map_or(false, |a| a.flying);
+                let fold = w
+                    .fold_time
+                    .map(|ft| ((now - ft) as f64 / WINGS_FOLD_TICKS as f64).clamp(0.0, 1.0))
+                    .unwrap_or(0.0);
                 if let Some(pos) = owner.position(h) {
-                    push_wings(&mut lines, &mut quads, pos, look, age, flying, now as f64);
+                    push_wings(&mut lines, &mut quads, pos, forward, age, flying, now as f64, fold);
                 }
             }
             let rf_opt = state.ritual_fx.take();
