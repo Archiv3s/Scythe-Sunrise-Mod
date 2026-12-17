@@ -1183,7 +1183,7 @@ fn server_skill_tick(server: &mut dyn ServerHost) {
                 let _ = t.set_no_gravity(server, false);
             }
         }
-    } else if r.elapsed > RITUAL_FX_TICKS + 40 {
+    } else if r.elapsed as i64 > RITUAL_FX_TICKS + 40 {
         for &t in &r.targets {
             let alive = {
                 let h: &dyn Host = &*server;
@@ -2139,7 +2139,7 @@ impl Hooks for Mod {
                 let t = (age / SLASH_LIFE_TICKS as f64).clamp(0.0, 1.0);
                 push_slash(&mut lines, &mut quads, origin, dir, t, 1.0 - t * t);
             }
-            if let Some(w) = state.wings {
+            if let Some(ref w) = state.wings {
                 let age = (now - w.start_time) as f64;
                 let look = match owner.rotation(h) {
                     Some(r) => look_vector(&r),
