@@ -13,11 +13,10 @@
 //! ring around that locked mob instead of near the player, and the lock (the
 //! mob pinned at its anchor) lasts as long as right-clicks keep repeating.
 //!
-//! Crouch + right-click with the scythe opens the skill wheel on the client:
-//! five slices around an open book in the middle, with the hovered skill's
-//! description on the side. The pointer is freed while the wheel is open;
-//! left-click picks the slice under the cursor and closes the wheel,
-//! right-click just closes it. While crouching, right-click does not cast.
+//! Crouch + right-click opens the skill wheel (a mod screen): five slices around
+//! an open book in the middle, a description panel on the right. Clicking a
+//! slice equips it and tells the server. The skills are CHAIN, DEATH SLASH,
+//! DEATH ANGEL WINGS, ??? (empty) and SACRIFICIAL.
 //!
 //! Effects are drawn by the client as engine world geometry (unlit lines and
 //! quads submitted from `submit_custom_geometry`), not vanilla particles, so
@@ -34,15 +33,17 @@
 //!   straightens when it attaches, and retracts back into the seal as the
 //!   seal shrinks and fades once the chain ends.
 
-use std::f32::consts::{FRAC_PI_2 as HALF_PI32, TAU as TAU32};
+use std::f32::consts::TAU as TAU_F;
 use std::f64::consts::TAU;
 use std::ops::ControlFlow;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use mod_api::{
-    ClientHost, CriticalHitEvent, EntityRef, Flow, Host, HostSide, Hooks, LevelTickPostEvent,
-    MouseButtonPreEvent, RenderGuiPostEvent, RightClickItemEvent, SoundSource,
-    SubmitCustomGeometryEvent, WorldDepth, WorldLine, WorldQuad,
+    ClientHost, ComputeFogColorEvent, CriticalHitEvent, DrawContext, EntityRef, Flow, GuiVertex,
+    Host, HostSide, Hooks, IPayloadContext, IPayloadHandler, LevelTickPostEvent, PayloadBytes,
+    PayloadHandleError, PayloadId, PlayerAbilities, Registrar, RegistrationContext,
+    RenderFogEvent, RightClickItemEvent, ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent,
+    SoundSource, SubmitCustomGeometryEvent, WorldDepth, WorldLine, WorldQuad,
 };
 
 const ITEM_ID: &str = "scythe:withering_scythe";
@@ -103,57 +104,119 @@ const SEAL_SPIN: f64 = 0.035;
 /// Ticks the portal takes to close (shrink, fade, chain retract) at the end.
 const CLOSE_TICKS: i64 = 8;
 
-// --- skill wheel ---
-
-/// Slots on the skill wheel.
+// --- Skill wheel ---
+/// Raw channel id the client uses to tell the server which wheel skill is selected.
+const CHANNEL: &str = "scythe:skill";
+const SKILL_CHAIN: u8 = 0;
+const SKILL_SLASH: u8 = 1;
+const SKILL_WINGS: u8 = 2;
+const SKILL_EMPTY: u8 = 3;
+const SKILL_SACRIFICIAL: u8 = 4;
 const SKILL_COUNT: usize = 5;
-/// Names shown on the wheel slices.
+const SKILL_LABELS: [&str; SKILL_COUNT] = ["CHAIN", "DEATH SLASH", "WINGS", "???", "SACRIFICIAL"];
 const SKILL_NAMES: [&str; SKILL_COUNT] = [
     "CHAIN",
     "DEATH SLASH",
     "DEATH ANGEL WINGS",
-    "EMPTY",
+    "???",
     "SACRIFICIAL",
 ];
-/// Lines shown in the side panel for the hovered skill.
-const SKILL_DESCS: [&[&str]; SKILL_COUNT] = [
+const SKILL_DESC_LINES: [&[&str]; SKILL_COUNT] = [
     &[
-        "Chains the nearest mob in range.",
-        "Recast within 2s to lock it in place",
-        "and open more seals around it.",
+        "Primary skill, the first chain spell.",
+        "Opens a seal near you and fires a",
+        "chain at the nearest mob ahead.",
+        "The chain curves out, straightens on",
+        "catch, and pulls the mob to the seal.",
+        "Recast before 2s to lock the mob",
+        "and ring it with more seals.",
     ],
-    &["A black slash that leaves a", "dark trail as it moves."],
-    &["Black wings unfold from your back.", "They flap while you fly."],
-    &["Nothing here yet."],
     &[
-        "Purple-black circle under your feet",
-        "grows to 50 blocks. Three pillars,",
-        "black sky, purple lightning.",
-        "Chains take the souls of everything",
-        "within 120 blocks. 20 min cooldown.",
+        "Death Slash. A black crescent slash",
+        "sweeps forward leaving a black",
+        "trail behind it, hitting every mob",
+        "in its path for 4 hearts.",
+    ],
+    &[
+        "Death Angel Wings. Four black wings",
+        "sprout from your back and let you fly.",
+        "They spread out when cast and flap",
+        "while you are flying.",
+        "Cast again to fold them away.",
+    ],
+    &["Not learned yet.", "Coming later."],
+    &[
+        "Sacrificial. A purple-black hexagram",
+        "circle opens under your feet and grows",
+        "to 50 blocks. Three black-purple",
+        "pillars rise at its points, black-purple",
+        "fog and a black sky with purple",
+        "lightning take over. Chains drop 30",
+        "blocks above every mob within 120",
+        "blocks, lift them slowly by the soul,",
+        "then kill them instantly.",
+        "Cooldown: 20 minutes",
     ],
 ];
-const SLICE_COLORS: [u32; SKILL_COUNT] = [
-    0xFF3A_2A5C,
-    0xFF4A_1F66,
-    0xFF24_1A3A,
-    0xFF1C_1C24,
-    0xFF5A_2A8C,
+const SKILL_CD_TEXT: [&str; SKILL_COUNT] = ["12s", "1s", "3s", "-", "20m"];
+const WHEEL_COLORS: [u32; SKILL_COUNT] = [
+    0xFF3D_2B6B,
+    0xFF15_151E,
+    0xFF2B_2138,
+    0xFF24_2424,
+    0xFF4B_1A63,
 ];
-const SLICE_ACTIVE_COLORS: [u32; SKILL_COUNT] = [
-    0xFF5A_44A0,
-    0xFF6A_2F90,
-    0xFF3A_2D5A,
-    0xFF2C_2C38,
-    0xFF7A_3AB8,
+const WHEEL_HOVER: [u32; SKILL_COUNT] = [
+    0xFF6E_52CC,
+    0xFF31_314D,
+    0xFF4B_3B69,
+    0xFF3A_3A3A,
+    0xFF8B_37BD,
 ];
-const SLICE_HOVER_COLORS: [u32; SKILL_COUNT] = [
-    0xFF7A_5FE0,
-    0xFF8A_4FD0,
-    0xFF5A_4A8A,
-    0xFF44_4458,
-    0xFFA0_60F0,
+const WHEEL_ACCENT: [u32; SKILL_COUNT] = [
+    0xFFC9_A8FF,
+    0xFFFF_FFFF,
+    0xFFC9_A8FF,
+    0xFF9A_9A9A,
+    0xFFE3_8BFF,
 ];
+
+/// Cooldown of Death Slash after a cast, in ticks.
+const SLASH_CD_TICKS: i64 = 20;
+/// Cooldown of Death Angel Wings after a cast, in ticks.
+const WINGS_CD_TICKS: i64 = 60;
+/// Cooldown of Sacrificial, in ticks (20 minutes).
+const SAC_CD_TICKS: i64 = 24000;
+/// How long the Death Slash visual lives, in ticks.
+const SLASH_LIFE_TICKS: i64 = 12;
+/// Reach of Death Slash, in blocks.
+const SLASH_RANGE: f64 = 9.0;
+/// Damage of Death Slash, in health points (4 hearts).
+const SLASH_DAMAGE: f32 = 8.0;
+/// Final radius of the Sacrificial circle, in blocks.
+const RITUAL_RADIUS: f64 = 50.0;
+/// Reach of Sacrificial for the chains, in blocks.
+const RITUAL_RANGE: f64 = 120.0;
+/// Ticks the Sacrificial circle takes to grow to full size.
+const RITUAL_GROW_TICKS: i64 = 160;
+/// Ritual tick at which the mobs start lifting.
+const RITUAL_LIFT_START: i32 = 40;
+/// Ritual tick at which the lifted mobs die.
+const RITUAL_KILL_TICK: i32 = 200;
+/// How long the Sacrificial visuals last, in ticks.
+const RITUAL_FX_TICKS: i64 = 240;
+/// Height above each enemy the chain seals open at, in blocks.
+const RITUAL_CHAIN_HEIGHT: f64 = 30.0;
+/// Most mobs one Sacrificial takes.
+const RITUAL_MAX_TARGETS: usize = 64;
+
+const COLOR_SLASH: u32 = 0xF805_050A;
+const COLOR_SLASH_EDGE: u32 = 0xFF9B_6BFF;
+const COLOR_WING: u32 = 0xE80B_0B14;
+const COLOR_WING_EDGE: u32 = 0xFF3A_2C5A;
+const COLOR_PILLAR: u32 = 0xD80A_0612;
+const COLOR_PILLAR_GLOW: u32 = 0xFF8B_37BD;
+const COLOR_SOUL: u32 = 0xFFE9_D5FF;
 
 struct Pull {
     owner_entity: EntityRef,
@@ -194,6 +257,29 @@ struct ClientFx {
     phase: f64,
 }
 
+struct SlashFx {
+    start_time: i64,
+    origin: [f64; 3],
+    dir: [f64; 3],
+}
+
+struct WingsFx {
+    start_time: i64,
+}
+
+struct RitualFx {
+    start_time: i64,
+    center: [f64; 3],
+    targets: Vec<EntityRef>,
+}
+
+struct Ritual {
+    owner: EntityRef,
+    center: [f64; 3],
+    elapsed: i32,
+    targets: Vec<EntityRef>,
+}
+
 struct State {
     pulls: Vec<Pull>,
     lock: Option<Lock>,
@@ -203,13 +289,22 @@ struct State {
     cooldown_ticks: i64,
     client_now: i64,
     client_cooldown_until: i64,
-    /// Skill wheel (client): open flag, hovered slice, picked skill.
-    wheel_open: bool,
-    wheel_hover: usize,
-    active_skill: usize,
-    /// Last drawn wheel centre and radius in GUI pixels, for hit testing.
-    wheel_center: [f32; 2],
-    wheel_radius: f32,
+    /// Skill selected on the client's wheel.
+    selected: u8,
+    /// Each player's selected skill as the server last heard it.
+    srv_sel: Vec<(EntityRef, u8)>,
+    /// Server skill cooldowns, in ticks.
+    skill_cd: [i64; SKILL_COUNT],
+    /// Client skill cooldowns, as a `game_time` tick.
+    client_skill_cd: [i64; SKILL_COUNT],
+    /// Live Death Slash visuals.
+    slashes: Vec<SlashFx>,
+    /// Live Death Angel Wings on the client.
+    wings: Option<WingsFx>,
+    /// Live Sacrificial visuals on the client.
+    ritual_fx: Option<RitualFx>,
+    /// Live Sacrificial on the server.
+    ritual: Option<Ritual>,
 }
 
 const fn new_state() -> State {
@@ -222,11 +317,14 @@ const fn new_state() -> State {
         cooldown_ticks: 0,
         client_now: 0,
         client_cooldown_until: -1_000_000,
-        wheel_open: false,
-        wheel_hover: 0,
-        active_skill: 0,
-        wheel_center: [0.0, 0.0],
-        wheel_radius: 0.0,
+        selected: SKILL_CHAIN,
+        srv_sel: Vec::new(),
+        skill_cd: [0; SKILL_COUNT],
+        client_skill_cd: [0; SKILL_COUNT],
+        slashes: Vec::new(),
+        wings: None,
+        ritual_fx: None,
+        ritual: None,
     }
 }
 
@@ -236,26 +334,30 @@ fn lock() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Which wheel slice a GUI-space cursor point is over, if any. Slice 0 starts at
-/// the top and the slices run clockwise. The middle (where the book is) is dead.
-fn wheel_pick(center: [f32; 2], radius: f32, cursor: [f32; 2]) -> Option<usize> {
-    let dx = cursor[0] - center[0];
-    let dy = cursor[1] - center[1];
-    let dist = (dx * dx + dy * dy).sqrt();
-    if dist < radius * 0.42 || dist > radius * 1.04 {
-        return None;
+/// Receives the wheel's selected skill from the client on the raw channel.
+struct SkillChannel;
+
+impl IPayloadHandler for SkillChannel {
+    fn handle(
+        &self,
+        payload: PayloadBytes,
+        context: &mut dyn IPayloadContext,
+    ) -> Result<(), PayloadHandleError> {
+        let Some(&b) = payload.0.first() else {
+            return Ok(());
+        };
+        if (b as usize) >= SKILL_COUNT {
+            return Ok(());
+        }
+        let player = context
+            .player()
+            .map_err(|_| PayloadHandleError::Failed("no player".into()))?;
+        let me = player.entity();
+        let mut state = lock();
+        state.srv_sel.retain(|(e, _)| *e != me);
+        state.srv_sel.push((me, b));
+        Ok(())
     }
-    let step = TAU32 / SKILL_COUNT as f32;
-    let a = dy.atan2(dx);
-    let mut rel = a + HALF_PI32;
-    while rel < 0.0 {
-        rel += TAU32;
-    }
-    while rel >= TAU32 {
-        rel -= TAU32;
-    }
-    let idx = (rel / step) as usize;
-    Some(idx.min(SKILL_COUNT - 1))
 }
 
 /// Vanilla look vector from yaw and pitch (degrees).
@@ -418,6 +520,14 @@ fn normalize(v: [f64; 3]) -> [f64; 3] {
     } else {
         [v[0] / len, v[1] / len, v[2] / len]
     }
+}
+
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn scale(v: [f64; 3], s: f64) -> [f64; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
 }
 
 fn plane_point(center: [f64; 3], u: [f64; 3], v: [f64; 3], r: f64, a: f64) -> [f64; 3] {
@@ -747,21 +857,606 @@ fn push_chain_curve(
     }
 }
 
+// --- skill visuals ---
+
+fn push_slash(
+    lines: &mut Vec<WorldLine>,
+    quads: &mut Vec<WorldQuad>,
+    origin: [f64; 3],
+    dir: [f64; 3],
+    progress: f64,
+    alpha: f64,
+) {
+    let up = [0.0, 1.0, 0.0];
+    let side = normalize(cross(dir, up));
+    let center = add(origin, scale(dir, 1.5 + 5.5 * progress));
+    let segments = 12usize;
+    let sweep = 1.1f64;
+    let mut prev_o = [0.0f64; 3];
+    let mut prev_i = [0.0f64; 3];
+    for k in 0..=segments {
+        let a = -sweep + 2.0 * sweep * k as f64 / segments as f64;
+        let radial = normalize(add(scale(dir, a.cos()), scale(side, a.sin())));
+        let outer = add(center, scale(radial, 2.6));
+        let inner = add(center, scale(radial, 1.7));
+        if k > 0 {
+            quads.push(WorldQuad::new(
+                [prev_i, prev_o, outer, inner],
+                with_alpha(COLOR_SLASH, alpha),
+                WorldDepth::Tested,
+            ));
+            lines.push(WorldLine::new(
+                prev_o,
+                outer,
+                with_alpha(COLOR_SLASH_EDGE, alpha * 0.9),
+                2.0,
+                WorldDepth::Tested,
+            ));
+        }
+        prev_o = outer;
+        prev_i = inner;
+    }
+}
+
+fn push_wings(
+    lines: &mut Vec<WorldLine>,
+    quads: &mut Vec<WorldQuad>,
+    pos: [f64; 3],
+    look: [f64; 3],
+    age: f64,
+    flying: bool,
+    time: f64,
+) {
+    let grow = (age / 10.0).min(1.0);
+    let up = [0.0, 1.0, 0.0];
+    let right = normalize(cross(look, up));
+    let back = add(add(pos, [0.0, 1.35, 0.0]), scale(look, -0.25));
+    let flap = if flying {
+        (time * 0.45).sin() * 0.55
+    } else {
+        (time * 0.08).sin() * 0.12
+    };
+    for &s in &[-1.0f64, 1.0] {
+        let r = scale(right, s);
+        let tip_u = add(
+            back,
+            add(scale(r, 2.3 * grow), add(scale(up, (1.1 + 0.8 * flap) * grow), scale(look, -0.4))),
+        );
+        let tip_low = add(
+            back,
+            add(scale(r, 1.9 * grow), add(scale(up, (0.1 + 0.6 * flap) * grow), scale(look, -0.3))),
+        );
+        let sh_top = add(back, scale(up, 0.25 * grow));
+        let sh_bot = add(back, scale(up, -0.4 * grow));
+        let alpha = 0.9;
+        quads.push(WorldQuad::new(
+            [sh_top, sh_bot, tip_low, tip_u],
+            with_alpha(COLOR_WING, alpha),
+            WorldDepth::Tested,
+        ));
+        lines.push(WorldLine::new(sh_top, tip_u, with_alpha(COLOR_WING_EDGE, alpha), 2.2, WorldDepth::Tested));
+        lines.push(WorldLine::new(sh_bot, tip_low, with_alpha(COLOR_WING_EDGE, alpha), 2.2, WorldDepth::Tested));
+        lines.push(WorldLine::new(tip_u, tip_low, with_alpha(COLOR_WING_EDGE, alpha), 2.2, WorldDepth::Tested));
+        let tip_d = add(
+            back,
+            add(scale(r, 1.5 * grow), add(scale(up, (-1.5 + 0.5 * flap) * grow), scale(look, -0.2))),
+        );
+        quads.push(WorldQuad::new(
+            [sh_bot, add(sh_bot, scale(up, -0.4)), tip_d, tip_low],
+            with_alpha(COLOR_WING, alpha * 0.85),
+            WorldDepth::Tested,
+        ));
+        lines.push(WorldLine::new(sh_bot, tip_d, with_alpha(COLOR_WING_EDGE, alpha), 2.0, WorldDepth::Tested));
+        lines.push(WorldLine::new(tip_low, tip_d, with_alpha(COLOR_WING_EDGE, alpha), 2.0, WorldDepth::Tested));
+    }
+}
+
+fn push_ritual_circle(lines: &mut Vec<WorldLine>, center: [f64; 3], radius: f64, alpha: f64, time: f64) {
+    let u = [1.0, 0.0, 0.0];
+    let v = [0.0, 0.0, 1.0];
+    let breathe = 1.0 + 0.02 * (time * 0.15).sin();
+    let r = radius * breathe;
+    push_ring(lines, center, u, v, r, 72, with_alpha(COLOR_PILLAR_GLOW, alpha), 3.0);
+    push_ring(lines, center, u, v, r * 0.93, 64, with_alpha(COLOR_SEAL, alpha), 2.0);
+    push_ring(lines, center, u, v, r * 0.62, 56, with_alpha(COLOR_SEAL_DIM, alpha), 1.8);
+    push_ring(lines, center, u, v, r * 0.38, 48, with_alpha(COLOR_SEAL, alpha), 1.6);
+    push_ring(lines, center, u, v, r * 0.10, 24, with_alpha(COLOR_SEAL_DIM, alpha), 2.0);
+    // Two overlapping triangles: the hexagram from the reference circle.
+    for &phase in &[0.0f64, TAU / 6.0] {
+        for k in 0..3 {
+            let a0 = phase + TAU * k as f64 / 3.0 + time * 0.02;
+            let a1 = a0 + TAU / 3.0;
+            let p0 = plane_point(center, u, v, r * 0.9, a0);
+            let p1 = plane_point(center, u, v, r * 0.9, a1);
+            lines.push(WorldLine::new(p0, p1, with_alpha(COLOR_SEAL, alpha), 2.4, WorldDepth::Tested));
+        }
+    }
+    for k in 0..48 {
+        let ang = TAU * k as f64 / 48.0;
+        push_rune(lines, center, u, v, r * 0.80, ang, with_alpha(COLOR_GLYPH, alpha * 0.8), 1.3);
+    }
+}
+
+fn push_pillar(
+    lines: &mut Vec<WorldLine>,
+    quads: &mut Vec<WorldQuad>,
+    base: [f64; 3],
+    height: f64,
+    width: f64,
+    alpha: f64,
+    time: f64,
+) {
+    let hw = width * 0.5;
+    let top = [base[0], base[1] + height, base[2]];
+    quads.push(WorldQuad::new(
+        [
+            [base[0] - hw, base[1], base[2]],
+            [base[0] + hw, base[1], base[2]],
+            [top[0] + hw, top[1], top[2]],
+            [top[0] - hw, top[1], top[2]],
+        ],
+        with_alpha(COLOR_PILLAR, alpha),
+        WorldDepth::Tested,
+    ));
+    quads.push(WorldQuad::new(
+        [
+            [base[0], base[1], base[2] - hw],
+            [base[0], base[1], base[2] + hw],
+            [top[0], top[1], top[2] + hw],
+            [top[0], top[1], top[2] - hw],
+        ],
+        with_alpha(COLOR_PILLAR, alpha),
+        WorldDepth::Tested,
+    ));
+    let glow = 0.55 + 0.35 * (time * 0.3 + base[0]).sin();
+    for &(dx, dz) in &[(-hw, -hw), (hw, -hw), (hw, hw), (-hw, hw)] {
+        lines.push(WorldLine::new(
+            [base[0] + dx, base[1], base[2] + dz],
+            [top[0] + dx, top[1], top[2] + dz],
+            with_alpha(COLOR_PILLAR_GLOW, alpha * glow),
+            2.6,
+            WorldDepth::Tested,
+        ));
+    }
+    push_ring(
+        lines,
+        [top[0], top[1] + 0.05, top[2]],
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        width * 1.3,
+        20,
+        with_alpha(COLOR_PILLAR_GLOW, alpha * glow),
+        2.2,
+    );
+}
+
+/// Living non-player mobs within `range` of `center` (feet positions).
+fn gather_mobs(host: &dyn Host, me: EntityRef, center: [f64; 3], range: f64) -> Vec<EntityRef> {
+    let mut out = Vec::new();
+    let Some(level) = me.level(host) else {
+        return out;
+    };
+    let min = [center[0] - range, center[1] - range, center[2] - range];
+    let max = [center[0] + range, center[1] + range, center[2] + range];
+    let _ = level.visit_entities_in(host, min, max, &mut |entity| {
+        if out.len() >= RITUAL_MAX_TARGETS {
+            return ControlFlow::Break(());
+        }
+        if entity == me || entity.is_alive(host) != Some(true) {
+            return ControlFlow::Continue(());
+        }
+        if host.living(entity).map_or(true, |l| l.player(host).is_some()) {
+            return ControlFlow::Continue(());
+        }
+        let Some(pos) = entity.position(host) else {
+            return ControlFlow::Continue(());
+        };
+        let dx = pos[0] - center[0];
+        let dy = pos[1] - center[1];
+        let dz = pos[2] - center[2];
+        if dx * dx + dy * dy + dz * dz <= range * range {
+            out.push(entity);
+        }
+        ControlFlow::Continue(())
+    });
+    out
+}
+
+// --- server skill casts ---
+
+fn server_skill_cast(
+    server: &mut dyn ServerHost,
+    me: EntityRef,
+    _eye: [f64; 3],
+    look: [f64; 3],
+    feet: [f64; 3],
+    sel: u8,
+) {
+    let idx = sel as usize;
+    if idx >= SKILL_COUNT {
+        return;
+    }
+    {
+        let state = lock();
+        if state.skill_cd[idx] > 0 {
+            return;
+        }
+    }
+    match sel {
+        SKILL_SLASH => {
+            let mut targets: Vec<EntityRef> = Vec::new();
+            let flat = normalize([look[0], 0.0, look[2]]);
+            {
+                let h: &dyn Host = &*server;
+                if let Some(level) = me.level(h) {
+                    let min = [feet[0] - SLASH_RANGE, feet[1] - 2.0, feet[2] - SLASH_RANGE];
+                    let max = [feet[0] + SLASH_RANGE, feet[1] + 4.0, feet[2] + SLASH_RANGE];
+                    let _ = level.visit_entities_in(h, min, max, &mut |e| {
+                        if e == me || e.is_alive(h) != Some(true) {
+                            return ControlFlow::Continue(());
+                        }
+                        if h.living(e).map_or(true, |l| l.player(h).is_some()) {
+                            return ControlFlow::Continue(());
+                        }
+                        if let Some(p) = e.position(h) {
+                            let dx = p[0] - feet[0];
+                            let dz = p[2] - feet[2];
+                            let d = (dx * dx + dz * dz).sqrt();
+                            if d <= SLASH_RANGE && (dx * flat[0] + dz * flat[2]) / d.max(1e-6) > 0.45 {
+                                targets.push(e);
+                            }
+                        }
+                        ControlFlow::Continue(())
+                    });
+                }
+            }
+            lock().skill_cd[idx] = SLASH_CD_TICKS;
+            for t in targets {
+                let _ = t.hurt(server, "minecraft:player_attack", SLASH_DAMAGE, None, Some(me));
+            }
+        }
+        SKILL_WINGS => {
+            let ab = {
+                let h: &dyn Host = &*server;
+                me.abilities(h)
+            };
+            if let Some(mut ab) = ab {
+                let on = !(ab.flying && ab.may_fly);
+                ab.flying = on;
+                ab.may_fly = on;
+                let _ = me.set_abilities(server, ab);
+                lock().skill_cd[idx] = WINGS_CD_TICKS;
+            }
+        }
+        SKILL_SACRIFICIAL => {
+            let targets = {
+                let h: &dyn Host = &*server;
+                gather_mobs(h, me, feet, RITUAL_RANGE)
+            };
+            let mut state = lock();
+            state.skill_cd[idx] = SAC_CD_TICKS;
+            state.ritual = Some(Ritual {
+                owner: me,
+                center: feet,
+                elapsed: 0,
+                targets,
+            });
+        }
+        _ => {}
+    }
+}
+
+fn server_skill_tick(server: &mut dyn ServerHost) {
+    let mut state = lock();
+    for i in 1..SKILL_COUNT {
+        if state.skill_cd[i] > 0 {
+            state.skill_cd[i] -= 1;
+        }
+    }
+    let Some(mut r) = state.ritual.take() else {
+        return;
+    };
+    drop(state);
+    r.elapsed += 1;
+    let mut finished = false;
+    if r.elapsed >= RITUAL_LIFT_START && r.elapsed < RITUAL_KILL_TICK {
+        for &t in &r.targets {
+            let alive = {
+                let h: &dyn Host = &*server;
+                t.is_alive(h) == Some(true)
+            };
+            if alive {
+                let _ = t.set_no_gravity(server, true);
+                let _ = t.set_delta_movement(server, [0.0, 0.12, 0.0]);
+                let _ = t.sync_velocity(server);
+            }
+        }
+    } else if r.elapsed == RITUAL_KILL_TICK {
+        for &t in &r.targets {
+            let alive = {
+                let h: &dyn Host = &*server;
+                t.is_alive(h) == Some(true)
+            };
+            if alive {
+                let _ = t.kill(server);
+                let _ = t.set_no_gravity(server, false);
+            }
+        }
+    } else if r.elapsed > RITUAL_FX_TICKS + 40 {
+        for &t in &r.targets {
+            let alive = {
+                let h: &dyn Host = &*server;
+                t.is_alive(h) == Some(true)
+            };
+            if alive {
+                let _ = t.set_no_gravity(server, false);
+            }
+        }
+        finished = true;
+    }
+    if !finished {
+        let _ = r.owner;
+        let _ = r.center;
+        lock().ritual = Some(r);
+    }
+}
+
+// --- client skill casts ---
+
+fn client_skill_cast(
+    host: &mut dyn ClientHost,
+    me: EntityRef,
+    _eye: [f64; 3],
+    look: [f64; 3],
+    feet: [f64; 3],
+    sel: u8,
+    now: i64,
+) {
+    let idx = sel as usize;
+    if idx >= SKILL_COUNT {
+        return;
+    }
+    {
+        let state = lock();
+        if state.client_skill_cd[idx] > now {
+            return;
+        }
+    }
+    match sel {
+        SKILL_SLASH => {
+            let flat = normalize([look[0], 0.0, look[2]]);
+            let mut state = lock();
+            state.client_skill_cd[idx] = now + SLASH_CD_TICKS;
+            state.slashes.push(SlashFx {
+                start_time: now,
+                origin: feet,
+                dir: flat,
+            });
+        }
+        SKILL_WINGS => {
+            let mut state = lock();
+            state.client_skill_cd[idx] = now + WINGS_CD_TICKS;
+            if state.wings.is_some() {
+                state.wings = None;
+            } else {
+                state.wings = Some(WingsFx { start_time: now });
+            }
+        }
+        SKILL_SACRIFICIAL => {
+            let targets = {
+                let h: &dyn Host = host;
+                gather_mobs(h, me, feet, RITUAL_RANGE)
+            };
+            let mut state = lock();
+            state.client_skill_cd[idx] = now + SAC_CD_TICKS;
+            state.ritual_fx = Some(RitualFx {
+                start_time: now,
+                center: feet,
+                targets,
+            });
+        }
+        _ => {}
+    }
+}
+
+// --- skill wheel (client screen) ---
+
+fn wheel_geom(w: f32, h: f32) -> (f32, f32, f32) {
+    let r = (h * 0.38).min(w * 0.30).max(40.0);
+    (w * 0.40, h * 0.5, r)
+}
+
+fn wheel_hit(w: f32, h: f32, mouse: [f32; 2]) -> Option<usize> {
+    let (cx, cy, r) = wheel_geom(w, h);
+    let dx = mouse[0] - cx;
+    let dy = mouse[1] - cy;
+    let d = (dx * dx + dy * dy).sqrt();
+    if d > r || d < r * 0.30 {
+        return None;
+    }
+    let mut a = dx.atan2(-dy);
+    if a < 0.0 {
+        a += TAU_F;
+    }
+    let idx = (a / (TAU_F / SKILL_COUNT as f32)).floor() as usize % SKILL_COUNT;
+    Some(idx)
+}
+
+fn tri_quad(tris: &mut Vec<[GuiVertex; 3]>, q: [[f32; 2]; 4], color: u32) {
+    let v = |p: [f32; 2]| GuiVertex { pos: p, argb: color };
+    tris.push([v(q[0]), v(q[1]), v(q[2])]);
+    tris.push([v(q[0]), v(q[2]), v(q[3])]);
+}
+
+fn draw_wheel(
+    draw: &mut dyn DrawContext,
+    w: f32,
+    h: f32,
+    mouse: [f32; 2],
+    sel: u8,
+    cd: [i64; SKILL_COUNT],
+) {
+    let (cx, cy, r) = wheel_geom(w, h);
+    let hovered = wheel_hit(w, h, mouse);
+    draw.fill([0.0, 0.0, w, h], 0x9900_0000);
+    let segs = 10usize;
+    let mut tris: Vec<[GuiVertex; 3]> = Vec::new();
+    let slice = TAU_F / SKILL_COUNT as f32;
+    for i in 0..SKILL_COUNT {
+        let a0 = i as f32 * slice;
+        let a1 = a0 + slice;
+        let col = if hovered == Some(i) || sel as usize == i {
+            WHEEL_HOVER[i]
+        } else {
+            WHEEL_COLORS[i]
+        };
+        let center = GuiVertex { pos: [cx, cy], argb: col };
+        let mut prev = GuiVertex {
+            pos: [cx + (r - 2.0) * a0.sin(), cy - (r - 2.0) * a0.cos()],
+            argb: col,
+        };
+        for k in 1..=segs {
+            let a = a0 + (a1 - a0) * k as f32 / segs as f32;
+            let cur = GuiVertex {
+                pos: [cx + (r - 2.0) * a.sin(), cy - (r - 2.0) * a.cos()],
+                argb: col,
+            };
+            tris.push([center, prev, cur]);
+            prev = cur;
+        }
+    }
+    // Centre disc with the open book.
+    let cr = r * 0.30;
+    let cc = GuiVertex { pos: [cx, cy], argb: 0xFF14_101E };
+    let mut prev_c = GuiVertex {
+        pos: [cx + cr, cy],
+        argb: 0xFF14_101E,
+    };
+    for k in 1..=28 {
+        let a = TAU_F * k as f32 / 28.0;
+        let cur = GuiVertex {
+            pos: [cx + cr * a.cos(), cy + cr * a.sin()],
+            argb: 0xFF14_101E,
+        };
+        tris.push([cc, prev_c, cur]);
+        prev_c = cur;
+    }
+    let page = 0xFFE9_E1FF;
+    let cover = 0xFF6E_52CC;
+    tri_quad(
+        &mut tris,
+        [
+            [cx - 26.0, cy - 12.0],
+            [cx - 2.5, cy - 6.0],
+            [cx - 2.5, cy + 14.0],
+            [cx - 26.0, cy + 8.0],
+        ],
+        page,
+    );
+    tri_quad(
+        &mut tris,
+        [
+            [cx + 26.0, cy - 12.0],
+            [cx + 2.5, cy - 6.0],
+            [cx + 2.5, cy + 14.0],
+            [cx + 26.0, cy + 8.0],
+        ],
+        page,
+    );
+    tri_quad(
+        &mut tris,
+        [
+            [cx - 27.0, cy - 14.0],
+            [cx - 2.0, cy - 8.0],
+            [cx - 2.0, cy - 5.0],
+            [cx - 27.0, cy - 11.0],
+        ],
+        cover,
+    );
+    tri_quad(
+        &mut tris,
+        [
+            [cx + 27.0, cy - 14.0],
+            [cx + 2.0, cy - 8.0],
+            [cx + 2.0, cy - 5.0],
+            [cx + 27.0, cy - 11.0],
+        ],
+        cover,
+    );
+    tri_quad(
+        &mut tris,
+        [
+            [cx - 1.5, cy - 20.0],
+            [cx + 1.5, cy - 20.0],
+            [cx + 1.5, cy + 15.0],
+            [cx - 1.5, cy + 15.0],
+        ],
+        0xFF3A_2B66,
+    );
+    let _ = draw.draw_gui(&mut |canvas| canvas.triangles(&tris));
+    // Slice labels.
+    for i in 0..SKILL_COUNT {
+        let a = (i as f32 + 0.5) * slice;
+        let lx = cx + r * 0.66 * a.sin();
+        let ly = cy - r * 0.66 * a.cos();
+        let tw = draw.text_width(SKILL_LABELS[i]);
+        draw.text(SKILL_LABELS[i], [lx - tw * 0.5, ly - 4.0], 0xFFFF_FFFF, true);
+    }
+    let title = "SCYTHE SKILLS";
+    let tw = draw.text_width(title);
+    draw.text_scaled(title, [cx - tw * 0.62, cy - r - 28.0], 1.2, 0xFFFF_FFFF, true);
+    // Info panel on the right.
+    let show = hovered.unwrap_or(sel as usize);
+    let px = cx + r + 18.0;
+    let pw = 168.0;
+    let py = cy - 78.0;
+    let ph = 152.0;
+    draw.fill([px, py, pw, ph], 0xD008_0812);
+    draw.text(SKILL_NAMES[show], [px + 8.0, py + 8.0], WHEEL_ACCENT[show], true);
+    let mut ty = py + 24.0;
+    for line in SKILL_DESC_LINES[show] {
+        draw.text_scaled(line, [px + 8.0, ty], 0.75, 0xFFE8_E0F4, false);
+        ty += 10.0;
+    }
+    let cd_line = format!("COOLDOWN: {}", SKILL_CD_TEXT[show]);
+    draw.text_scaled(&cd_line, [px + 8.0, py + ph - 34.0], 0.8, 0xFFC9_A8FF, false);
+    let rem = cd[show];
+    if rem > 0 {
+        let s = (rem as f64 / 20.0).ceil() as i64;
+        let line = format!("ON COOLDOWN: {}s", s.max(0));
+        draw.text_scaled(&line, [px + 8.0, py + ph - 22.0], 0.8, 0xFF9A_9AAA, false);
+    } else {
+        draw.text_scaled("READY", [px + 8.0, py + ph - 22.0], 0.8, 0xFF6B_E07A, false);
+    }
+    draw.text_scaled(
+        "Click a slice to equip - Esc closes",
+        [8.0, h - 16.0],
+        0.9,
+        0xFFD0_C8E8,
+        false,
+    );
+}
+
 #[derive(Default)]
 struct Mod;
 
 #[mod_api::sunrise_mod]
 impl Hooks for Mod {
+    /// Registers the raw skill channel the wheel sends on.
+    fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
+        let mut reg = r.payload_handlers();
+        let mut pr = reg.registrar("1");
+        pr.play_raw(PayloadId(CHANNEL.to_string()), Some(Arc::new(SkillChannel)));
+    }
+
     /// Melee crits on living targets. Left unchanged for now.
     fn critical_hit(&self, host: HostSide<'_>, event: &mut CriticalHitEvent<'_>) {
         let _ = (host, event);
     }
 
     /// Right-click with the Withering Scythe: chain the nearest mob in the cone ahead.
-    /// A recast before the first seal's 2 seconds run out locks the mob and opens
-    /// another seal around it. At most three seals live at once; the 12 s cooldown
-    /// starts once the last seal of the sequence closes. Crouch + right-click opens
-    /// the skill wheel on the client and does not cast.
+    /// Crouch + right-click opens the skill wheel instead. Other equipped skills
+    /// run their own cast.
     fn right_click_item(&self, host: HostSide<'_>, event: &mut RightClickItemEvent<'_>) -> Flow {
         match host {
             HostSide::Server(server) => {
@@ -774,10 +1469,6 @@ impl Hooks for Mod {
                     return Flow::Continue;
                 };
                 let me = player.entity();
-                if me.is_shift_key_down(host) == Some(true) {
-                    // Crouch + right-click opens the client's skill wheel.
-                    return Flow::Continue;
-                }
                 let (Some(eye), Some(rot)) = (me.eye_position(host), me.rotation(host)) else {
                     return Flow::Continue;
                 };
@@ -785,6 +1476,20 @@ impl Hooks for Mod {
                 let Some(feet) = me.position(host) else {
                     return Flow::Continue;
                 };
+                if me.is_crouching(host) == Some(true) {
+                    return Flow::Continue;
+                }
+                let sel = lock()
+                    .srv_sel
+                    .iter()
+                    .rev()
+                    .find(|(e, _)| *e == me)
+                    .map(|(_, s)| *s)
+                    .unwrap_or(SKILL_CHAIN);
+                if sel != SKILL_CHAIN {
+                    server_skill_cast(server, me, eye, look, feet, sel);
+                    return Flow::Continue;
+                }
 
                 let mut sound_at: Option<[f64; 3]> = None;
                 let mut state = lock();
@@ -925,28 +1630,6 @@ impl Hooks for Mod {
                 let Some(me) = client.camera_entity() else {
                     return Flow::Continue;
                 };
-                // Crouch + right-click: toggle the skill wheel and free the pointer
-                // while it is open. No chain is cast.
-                if me.is_shift_key_down(host) == Some(true) {
-                    let now_open = {
-                        let mut state = lock();
-                        state.wheel_open = !state.wheel_open;
-                        state.wheel_hover = state.active_skill;
-                        state.wheel_open
-                    };
-                    client.set_mouse_grabbed(!now_open);
-                    return Flow::Continue;
-                }
-                // Any other right-click while the wheel is open just closes it.
-                {
-                    let mut state = lock();
-                    if state.wheel_open {
-                        state.wheel_open = false;
-                        drop(state);
-                        client.set_mouse_grabbed(true);
-                        return Flow::Continue;
-                    }
-                }
                 let (Some(eye), Some(rot)) = (me.eye_position(host), me.rotation(host)) else {
                     return Flow::Continue;
                 };
@@ -954,6 +1637,16 @@ impl Hooks for Mod {
                 let Some(feet) = me.position(host) else {
                     return Flow::Continue;
                 };
+                if me.is_crouching(host) == Some(true) {
+                    client.mod_screen_open("scythe");
+                    return Flow::Continue;
+                }
+                let now0 = lock().client_now;
+                let sel = lock().selected;
+                if sel != SKILL_CHAIN {
+                    client_skill_cast(client, me, eye, look, feet, sel, now0);
+                    return Flow::Continue;
+                }
                 let mut state = lock();
                 let now = state.client_now;
 
@@ -1039,175 +1732,15 @@ impl Hooks for Mod {
         }
     }
 
-    /// While the skill wheel is open the pointer is free: left-click picks the
-    /// slice under the cursor, right-click closes the wheel. Either way the
-    /// mouse is grabbed again and the click is not passed on.
-    fn mouse_button_pre(&self, host: &mut dyn ClientHost, event: &mut MouseButtonPreEvent) -> Flow {
-        let (open, center, radius) = {
-            let state = lock();
-            (state.wheel_open, state.wheel_center, state.wheel_radius)
-        };
-        if !open {
-            return Flow::Continue;
-        }
-        if event.pressed {
-            if event.button == 0 {
-                if let Some(idx) = wheel_pick(center, radius, host.cursor()) {
-                    let mut state = lock();
-                    state.active_skill = idx;
-                    state.wheel_open = false;
-                } else {
-                    lock().wheel_open = false;
-                }
-            } else if event.button == 1 {
-                lock().wheel_open = false;
-            }
-            host.set_mouse_grabbed(true);
-        }
-        Flow::Cancel
-    }
-
-    /// Draw the skill wheel over the HUD while it is open: five slices around
-    /// an open book in the middle, and the hovered skill's description on the side.
-    fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
-        let (open, active) = {
-            let state = lock();
-            (state.wheel_open, state.active_skill)
-        };
-        if !open {
-            return;
-        }
-        let draw = &mut *event.draw;
-        let [w, h] = draw.size();
-        let cx = w * 0.5;
-        let cy = h * 0.5;
-        let r = (w.min(h) * 0.34).clamp(70.0, 150.0);
-        let center = [cx, cy];
-        let hover = wheel_pick(center, r, host.cursor()).unwrap_or(active.min(SKILL_COUNT - 1));
-        {
-            let mut state = lock();
-            state.wheel_center = center;
-            state.wheel_radius = r;
-            state.wheel_hover = hover;
-        }
-        let inner = r * 0.46;
-        let step = TAU32 / SKILL_COUNT as f32;
-        for i in 0..SKILL_COUNT {
-            let a0 = -HALF_PI32 + i as f32 * step + 0.025;
-            let a1 = -HALF_PI32 + (i + 1) as f32 * step - 0.025;
-            let (s0, c0) = a0.sin_cos();
-            let (s1, c1) = a1.sin_cos();
-            let p = |rad: f32, s: f32, c: f32| [cx + c * rad, cy + s * rad];
-            let pts = [
-                p(inner, s0, c0),
-                p(r, s0, c0),
-                p(r, s1, c1),
-                p(inner, s1, c1),
-            ];
-            let color = if i == hover {
-                SLICE_HOVER_COLORS[i]
-            } else if i == active {
-                SLICE_ACTIVE_COLORS[i]
-            } else {
-                SLICE_COLORS[i]
-            };
-            draw.quad(pts, color);
-            let mid = (a0 + a1) * 0.5;
-            let (sm, cm) = mid.sin_cos();
-            let lr = (inner + r) * 0.5;
-            let label = SKILL_NAMES[i];
-            let tw = draw.text_width(label) * 0.5;
-            draw.text_scaled(
-                label,
-                [cx + cm * lr - tw * 0.5, cy + sm * lr - 4.0],
-                0.5,
-                0xFFF3_EAFF,
-                true,
-            );
-        }
-        // Dark plate and the open book in the middle of the wheel.
-        draw.fill(
-            [cx - inner, cy - inner, inner * 2.0, inner * 2.0],
-            0xE014_0C22,
-        );
-        let bw = inner * 0.86;
-        let bh = inner * 0.62;
-        // Covers.
-        draw.quad(
-            [
-                [cx - bw - 4.0, cy - bh - 3.0],
-                [cx, cy - bh + 5.0],
-                [cx, cy + bh + 7.0],
-                [cx - bw - 4.0, cy + bh + 1.0],
-            ],
-            0xFF2B_1D45,
-        );
-        draw.quad(
-            [
-                [cx + bw + 4.0, cy - bh - 3.0],
-                [cx, cy - bh + 5.0],
-                [cx, cy + bh + 7.0],
-                [cx + bw + 4.0, cy + bh + 1.0],
-            ],
-            0xFF2B_1D45,
-        );
-        // Open pages.
-        draw.quad(
-            [
-                [cx - bw, cy - bh],
-                [cx - 3.0, cy - bh + 8.0],
-                [cx - 3.0, cy + bh + 4.0],
-                [cx - bw, cy + bh - 2.0],
-            ],
-            0xFFF3_EAFF,
-        );
-        draw.quad(
-            [
-                [cx + bw, cy - bh],
-                [cx + 3.0, cy - bh + 8.0],
-                [cx + 3.0, cy + bh + 4.0],
-                [cx + bw, cy + bh - 2.0],
-            ],
-            0xFFF3_EAFF,
-        );
-        // Spine.
-        draw.fill(
-            [cx - 2.0, cy - bh + 7.0, 4.0, bh * 2.0 - 3.0],
-            0xFF7E_57C2,
-        );
-        // Decorative lines of text on the pages.
-        for k in 0..4 {
-            let y = cy - bh + 20.0 + k as f32 * 8.0;
-            draw.fill([cx - bw + 8.0, y, bw - 16.0, 2.0], 0xFF6A_5A8E);
-            draw.fill([cx + 8.0, y, bw - 16.0, 2.0], 0xFF6A_5A8E);
-        }
-        // Description panel for the hovered skill.
-        let pw = 124.0;
-        let ph = 84.0;
-        let panel_right = cx + r + 12.0;
-        let (px, py) = if panel_right + pw <= w - 6.0 {
-            (panel_right, cy - ph * 0.5)
-        } else {
-            (8.0, (cy + r + 8.0).min(h - ph - 6.0))
-        };
-        draw.fill([px, py, pw, ph], 0xC8_100A1E);
-        draw.fill([px, py, pw, 2.0], 0xFFB0_7CFF);
-        draw.text(SKILL_NAMES[hover], [px + 6.0, py + 7.0], 0xFFB0_7CFF, false);
-        let mut ty = py + 21.0;
-        for line in SKILL_DESCS[hover] {
-            draw.text(line, [px + 6.0, ty], 0xFFF3_EAFF, false);
-            ty += 10.0;
-        }
-    }
-
-    /// Each server level tick: tick the cooldown, tick the hold lock, and move
-    /// every held mob (pinned to its lock anchor while locked, otherwise pulled
-    /// toward the seal that caught it).
+    /// Each server level tick: tick the cooldowns, tick the skill ritual, tick
+    /// the hold lock, and move every held mob (pinned to its lock anchor while
+    /// locked, otherwise pulled toward the seal that caught it).
     fn level_tick_post(&self, host: HostSide<'_>, event: &mut LevelTickPostEvent) {
         let _ = event;
         let HostSide::Server(server) = host else {
             return;
         };
+        server_skill_tick(server);
         let mut state = lock();
         if state.cooldown_ticks > 0 {
             state.cooldown_ticks -= 1;
@@ -1332,7 +1865,91 @@ impl Hooks for Mod {
         }
     }
 
-    /// Each client frame: draw every live seal portal and its chain links.
+    /// The skill wheel screen: dim the world, draw the wheel around the open
+    /// book in the middle, highlight the hovered or equipped slice and show
+    /// the description panel on the right.
+    fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
+        if event.screen.mod_screen != Some("scythe") {
+            return;
+        }
+        let [w, h] = event.draw.size();
+        let mouse = host.cursor();
+        let state = lock();
+        let sel = state.selected;
+        let now = state.client_now;
+        let cd_chain = (state.client_cooldown_until - now).max(0);
+        let cdr = state.client_skill_cd;
+        drop(state);
+        let cd = [cd_chain, (cdr[1] - now).max(0), (cdr[2] - now).max(0), 0, (cdr[4] - now).max(0)];
+        draw_wheel(event.draw, w, h, mouse, sel, cd);
+    }
+
+    /// Clicking a slice of the wheel equips it, tells the server and closes the screen.
+    fn screen_mouse_button_pressed_pre(
+        &self,
+        host: &mut dyn ClientHost,
+        event: &mut ScreenMouseButtonPressedPreEvent<'_>,
+    ) -> Flow {
+        if event.screen.mod_screen != Some("scythe") {
+            return Flow::Continue;
+        }
+        if event.button != 0 {
+            return Flow::Cancel;
+        }
+        let w = event.screen.rect[2].max(1.0);
+        let h = event.screen.rect[3].max(1.0);
+        if let Some(idx) = wheel_hit(w, h, event.screen.mouse) {
+            {
+                let mut state = lock();
+                state.selected = idx as u8;
+            }
+            let _ = host.send_payload_to_server(
+                &PayloadId(CHANNEL.to_string()),
+                PayloadBytes(vec![idx as u8]),
+            );
+            host.mod_screen_close("scythe");
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
+    /// Sacrificial sky: near-black purple, flashing purple on the lightning beat.
+    fn compute_fog_color(&self, _host: &dyn ClientHost, event: &mut ComputeFogColorEvent<'_>) {
+        let state = lock();
+        let Some(rf) = &state.ritual_fx else {
+            return;
+        };
+        let age = state.client_now - rf.start_time;
+        if age > RITUAL_FX_TICKS {
+            return;
+        }
+        let flash = ((state.client_now % 47) < 4) as u8 as f32;
+        let t = ((age as f32) / RITUAL_GROW_TICKS as f32).clamp(0.0, 1.0).max(0.2);
+        event.rgb[0] = (0.05 + 0.45 * flash) * t;
+        event.rgb[1] = (0.01 + 0.20 * flash) * t;
+        event.rgb[2] = (0.08 + 0.65 * flash) * t;
+    }
+
+    /// Sacrificial fog: thick, close, and tinted black-purple.
+    fn render_fog(&self, _host: &dyn ClientHost, event: &mut RenderFogEvent<'_>) {
+        let state = lock();
+        let Some(rf) = &state.ritual_fx else {
+            return;
+        };
+        if state.client_now - rf.start_time > RITUAL_FX_TICKS {
+            return;
+        }
+        let fog = &mut *event.fog;
+        fog.environmental_end = fog.environmental_end.min(48.0);
+        fog.render_distance_end = fog.render_distance_end.min(96.0);
+        fog.sky_end = fog.sky_end.min(96.0);
+        fog.color[0] = 0.07;
+        fog.color[1] = 0.015;
+        fog.color[2] = 0.10;
+    }
+
+    /// Each client frame: draw every live seal portal, its chain links and the
+    /// skill visuals (Death Slash, wings, Sacrificial).
     fn submit_custom_geometry(&self, host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) {
         let h: &dyn Host = host;
         let view = event.view;
@@ -1422,12 +2039,9 @@ impl Hooks for Mod {
                 }
             }
         }
-        if draws.is_empty() {
-            return;
-        }
 
-        let mut lines: Vec<WorldLine> = Vec::with_capacity(640 * draws.len());
-        let mut quads: Vec<WorldQuad> = Vec::with_capacity(32 * draws.len());
+        let mut lines: Vec<WorldLine> = Vec::with_capacity(640 * draws.len() + 256);
+        let mut quads: Vec<WorldQuad> = Vec::with_capacity(32 * draws.len() + 64);
 
         for d in &draws {
             // 1. The seal portal at its own spawn spot. Its plane turns on any
@@ -1507,6 +2121,85 @@ impl Hooks for Mod {
                             2.6,
                         );
                     }
+                }
+            }
+        }
+
+        // 3. Skill visuals: Death Slash, Death Angel Wings, Sacrificial.
+        {
+            let mut state = lock();
+            let now = game_time;
+            state.slashes.retain(|s| now - s.start_time < SLASH_LIFE_TICKS);
+            let slashes: Vec<(f64, [f64; 3], [f64; 3])> = state
+                .slashes
+                .iter()
+                .map(|s| ((now - s.start_time) as f64, s.origin, s.dir))
+                .collect();
+            for (age, origin, dir) in slashes {
+                let t = (age / SLASH_LIFE_TICKS as f64).clamp(0.0, 1.0);
+                push_slash(&mut lines, &mut quads, origin, dir, t, 1.0 - t * t);
+            }
+            if let Some(w) = state.wings {
+                let age = (now - w.start_time) as f64;
+                let look = match owner.rotation(h) {
+                    Some(r) => look_vector(&r),
+                    None => [0.0, 0.0, 1.0],
+                };
+                let flying = owner.abilities(h).map_or(false, |a| a.flying);
+                if let Some(pos) = owner.position(h) {
+                    push_wings(&mut lines, &mut quads, pos, look, age, flying, now as f64);
+                }
+            }
+            let rf_opt = state.ritual_fx.take();
+            if let Some(rf) = rf_opt {
+                let age = now - rf.start_time;
+                if age <= RITUAL_FX_TICKS {
+                    let agef = age as f64;
+                    let radius = RITUAL_RADIUS * (agef / RITUAL_GROW_TICKS as f64).min(1.0);
+                    let fade = 1.0 - agef / RITUAL_FX_TICKS as f64;
+                    let alpha = (fade / 0.15).clamp(0.0, 1.0);
+                    let c = [rf.center[0], rf.center[1] + 0.05, rf.center[2]];
+                    if radius > 0.5 {
+                        push_ritual_circle(&mut lines, c, radius, alpha, now as f64);
+                        for k in 0..3 {
+                            let a = TAU * k as f64 / 3.0 + 1.0;
+                            let base = [
+                                c[0] + radius * 0.78 * a.cos(),
+                                c[1],
+                                c[2] + radius * 0.78 * a.sin(),
+                            ];
+                            push_pillar(&mut lines, &mut quads, base, 14.0, 2.2, alpha, now as f64);
+                        }
+                    }
+                    for &t in &rf.targets {
+                        let Some(tp) = t.position(h) else {
+                            continue;
+                        };
+                        let chest = [tp[0], tp[1] + 1.0, tp[2]];
+                        let seal = [tp[0], tp[1] + RITUAL_CHAIN_HEIGHT, tp[2]];
+                        push_seal(
+                            &mut lines,
+                            &mut quads,
+                            seal,
+                            [1.0, 0.0, 0.0],
+                            [0.0, 0.0, 1.0],
+                            1.3,
+                            now as f64 * 0.05,
+                            alpha,
+                            now as f64,
+                        );
+                        push_chain_curve(&mut lines, seal, chest, [0.0, 0.0, 0.0], 1.0, COLOR_CHAIN, 2.6);
+                        let lift = ((agef - RITUAL_LIFT_START as f64) / 40.0).clamp(0.0, 6.0);
+                        let soul = [chest[0], chest[1] + lift, chest[2]];
+                        let to_eye = normalize([
+                            eye[0] - soul[0],
+                            eye[1] - soul[1],
+                            eye[2] - soul[2],
+                        ]);
+                        let su = normalize(cross([0.0, 1.0, 0.0], to_eye));
+                        push_plane_quad(&mut quads, soul, su, [0.0, 1.0, 0.0], 0.25, with_alpha(COLOR_SOUL, alpha * 0.85));
+                    }
+                    state.ritual_fx = Some(rf);
                 }
             }
         }
