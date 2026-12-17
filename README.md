@@ -13,17 +13,23 @@ Draft port of the scythe to Sunrise native format. Compiles against SDK 814d486 
 - Server-side `right_click_item` hook. Only fires when the held stack is `scythe:withering_scythe`.
 - Finds the nearest living non-player mob within 16 blocks and inside a 30-degree cone ahead of the player's look direction.
 - At most **3 seals** can be live at once (`MAX_ACTIVE_PULLS`). A fourth right-click while three are live does nothing.
-- Every successful cast starts a **12-second cooldown** (`COOLDOWN_TICKS = 240`, ticked down in `level_tick_post`); right-clicks during the cooldown do nothing. With a 2-second hold and a 12-second cooldown, three stacked seals is the cap you can reach.
-- Each cast picks a random seal centre anywhere within **3.6 blocks** of the player: a uniform point in a ball of radius 1.0 to 3.6 centred on the chest (`SEAL_SPAWN_CENTER_Y = 1.2`), clamped so it never drops below 0.4 blocks above the feet. It is fixed in the world at cast time and does not follow the player. Client and server derive the same point from a shared seed, so the pull target and the drawn seal agree.
+- Every successful single cast starts a **12-second cooldown** (`COOLDOWN_TICKS = 240`), but the countdown only starts when the **last seal of the sequence closes** — so the combo below is not blocked by the cooldown of its first cast.
+- Each single cast picks a random seal centre anywhere within **3.6 blocks** of the player: a uniform point in a ball of radius 1.0 to 3.6 centred on the chest (`SEAL_SPAWN_CENTER_Y = 1.2`), clamped so it never drops below 0.4 blocks above the feet. It is fixed in the world at cast time and does not follow the player. Client and server derive the same point from a shared seed, so the pull target and the drawn seal agree.
 - The pull moves the mob **toward the seal's centre** (not the player) for up to 40 ticks (2 s). It stops at 1.5 blocks from the seal centre, on death, or when the owner is gone.
 - Driven from `level_tick_post` (server level tick), which applies velocity with `set_delta_movement` + `sync_velocity`.
+
+## Hold combo
+- **Recast before the first seal's 2 seconds run out** (i.e. while it is still pulling, before its 8-tick close starts): the mob the first seal caught is **locked** — pinned where it stands (anchor = its position at the moment of the recast, within 0.35 blocks) — and the new seal opens on a ring **1.1–1.8 blocks around that mob's chest**, not near the player. The first seal and chain stay.
+- While a target is locked, every further right-click refreshes the lock and opens another seal around the same mob while under the 3-seal cap. No target pick or cone check is needed for these; the extra seals hit the locked mob.
+- The lock **lasts as long as right-clicks keep arriving**: a 12-tick window (`LOCK_HOLD_GRACE_TICKS`) is refreshed by each right-click, so holding or repeatedly tapping right-click keeps the mob pinned. Once 12 ticks pass without a right-click (or the mob dies), the lock lets go and **every seal of the target closes over 8 ticks** (shrink, fade, chain retract) like a normal ending. Then the 12 s cooldown starts.
+- A combo cast is only available while the first seal is still in its 40-tick window (not yet closing, alive target, same owner). A cast with no live seal is the normal single cast and is subject to the cooldown.
 
 ## Chain effects (client, `submit_custom_geometry`)
 - Drawn as engine world geometry (`WorldLine` / `WorldQuad`, unlit, depth tested), not vanilla particles, so a launcher's low-performance particle setting does not cull them.
 - The seal is drawn layer by layer to match the reference art: a jagged cracked outer band of purple/white fragments with inward cracks and outward violet wisps, concentric purple rings (0.98x, 0.80x, 0.32x), a ring of 24 small white rune zigzags, a rosette of eight branching white glyphs, a solid white orb quad with a tight white ring and a soft lavender halo ring.
 - The seal's plane is not locked to vertical: its normal points at the target's chest, so the disc faces the target on any axis (side, tilted, level). It is re-aimed every frame while the target moves, so the seal turns to keep its face on the mob.
 - The seal is alive while open: the outer band breathes, the wisps flicker, the two haze rings pulse in radius and opacity, and the orb bloom pulses.
-- On right-click the client picks the same cone target and appends a new effect to a list (`Vec<ClientFx>`); each cast has its own start time, spawn point, target and close timer. Up to 3 are live at once, matching the server.
+- On right-click the client picks the same cone target and appends a new effect to a list (`Vec<ClientFx>`); each cast has its own start time, spawn point, target and close timer. Up to 3 are live at once, matching the server. A recast while one is live mirrors the server: the lock is set, the seal opens around the mob, and every seal of a locked target stays open until the lock lets go (12 ticks after the last right-click), then closes over 8 ticks.
 - The seal fades in and grows over 4 ticks, then spins slowly.
 - The chain runs from the seal to the mob's chest as interlocking elliptical links. For the first 6 ticks it shoots out along a slight curve (lateral bulge 10% of its length, downward droop 6%); that curve fades to straight as it attaches, and while attached the chain is a straight taut line that shortens as the mob is pulled in toward the seal.
 - The slash crescent was removed.
@@ -44,7 +50,7 @@ Draft port of the scythe to Sunrise native format. Compiles against SDK 814d486 
 
 ## Hook signatures checked (SDK 814d486, `crates/sunrise-mod-vocab/src/hooks/`)
 - `critical_hit(target_kind, vanilla_critical, critical: &mut bool, damage_multiplier: &mut f32)`, flat, both sides.
-- `right_click_item(&self, host: HostSide, event: &mut RightClickItemEvent) -> Flow`, both sides; `RightClickItemEvent { click: RightClick { player, stack, .. } }`.
+- `right_click_item(&self, host: HostSide, event: &mut RightClickItemEvent) -> Flow`, both sides; `RightClickItemEvent { click: RightClick { player, stack, .. } }`. Fires once per right-click (no held state), so the hold combo is driven by repeated right-clicks with a 12-tick grace window.
 - `level_tick_post(&self, host: HostSide, event: &mut LevelTickPostEvent)`, both sides.
 - `submit_custom_geometry(&self, host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>)`, client; `event.view: WorldRenderView` (`game_time`, `camera_forward()`, `camera_left()`, `camera_up()`), `event.draw.lines(&[WorldLine])`, `event.draw.quads(&[WorldQuad])`.
 - `attack_entity(entity, kind, pos, canceled: &mut bool)`, server, cancelable.
