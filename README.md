@@ -67,3 +67,14 @@ Draft port of the scythe to Sunrise native format. Compiles against SDK 814d486 
 - `hurt_enemy(stack, entity, kind)`, server, listen only.
 - `input_key(...)`, client, listen only.
 - `key_mapping_pre(mapping, pressed, canceled: &mut bool)`, client, cancelable.
+
+## Settings (Options > Mods -> Scythe -> Config)
+
+All skill cooldowns are editable in seconds for testing, under one "Cooldowns (testing)" heading:
+
+- **Chain cooldown:** 0 to 120 s, step 0.5, default 12 s. Starts when the last seal of a sequence closes.
+- **Death Slash cooldown:** 0 to 60 s, step 0.5, default 1 s.
+- **Death Angel Wings cooldown:** 0 to 120 s, step 0.5, default 3 s.
+- **Sacrificial cooldown:** 0 to 3600 s, step 5, default 1200 s (20 minutes).
+
+0 means the skill can be used again immediately. Slash, wings and Sacrificial read the setting when cast; the chain cooldown reads it when the cooldown starts. The wheel's COOLDOWN line shows the current values.

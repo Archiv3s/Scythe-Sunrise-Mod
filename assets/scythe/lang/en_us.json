@@ -1,3 +1,12 @@
 {
-  "item.scythe.withering_scythe": "Withering Scythe"
+  "item.scythe.withering_scythe": "Withering Scythe",
+  "scythe.category.cooldowns": "Cooldowns (testing)",
+  "scythe.setting.chain_cooldown": "Chain cooldown (seconds)",
+  "scythe.setting.chain_cooldown.tooltip": "Cooldown after a chain seal sequence closes. Default 12.",
+  "scythe.setting.slash_cooldown": "Death Slash cooldown (seconds)",
+  "scythe.setting.slash_cooldown.tooltip": "Cooldown after Death Slash. Default 1.",
+  "scythe.setting.wings_cooldown": "Death Angel Wings cooldown (seconds)",
+  "scythe.setting.wings_cooldown.tooltip": "Cooldown after toggling the wings. Default 3.",
+  "scythe.setting.sacrificial_cooldown": "Sacrificial cooldown (seconds)",
+  "scythe.setting.sacrificial_cooldown.tooltip": "Cooldown after Sacrificial. Default 1200 (20 minutes)."
 }

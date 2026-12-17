@@ -43,7 +43,7 @@ use mod_api::{
     Host, HostSide, Hooks, IPayloadContext, IPayloadHandler, LevelTickPostEvent, PayloadBytes,
     PayloadHandleError, PayloadId, PlayerRef, Registrar, RegistrationContext, RenderFogEvent,
     RightClickItemEvent, ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent, ServerHost,
-    SoundSource, SubmitCustomGeometryEvent, WorldDepth, WorldLine, WorldQuad,
+    SettingKey, SettingSpec, SoundSource, SubmitCustomGeometryEvent, WorldDepth, WorldLine, WorldQuad,
 };
 
 const ITEM_ID: &str = "scythe:withering_scythe";
@@ -69,6 +69,12 @@ const LOCK_SEAL_RING_MIN: f64 = 1.1;
 const LOCK_SEAL_RING_MAX: f64 = 1.8;
 /// How close a locked mob is pinned to its lock anchor, in blocks.
 const LOCK_ANCHOR_STOP: f64 = 0.35;
+/// Setting keys for the editable cooldowns (Options > Mods, in seconds, for testing).
+const SET_CHAIN_CD: &str = "chain_cooldown";
+const SET_SLASH_CD: &str = "slash_cooldown";
+const SET_WINGS_CD: &str = "wings_cooldown";
+const SET_SAC_CD: &str = "sacrificial_cooldown";
+const CATEGORY_COOLDOWNS: &str = "scythe.category.cooldowns";
 /// Sound played when the chain fires.
 const CHAIN_SOUND_START: &str = "minecraft:block.chain.break";
 /// Sound played when the chain reaches the mob.
@@ -154,10 +160,8 @@ const SKILL_DESC_LINES: [&[&str]; SKILL_COUNT] = [
         "blocks above every mob within 120",
         "blocks, lift them slowly by the soul,",
         "then kill them instantly.",
-        "Cooldown: 20 minutes",
     ],
 ];
-const SKILL_CD_TEXT: [&str; SKILL_COUNT] = ["12s", "1s", "3s", "-", "20m"];
 const WHEEL_COLORS: [u32; SKILL_COUNT] = [
     0xFF3D_2B6B,
     0xFF15_151E,
@@ -304,6 +308,11 @@ struct State {
     ritual_fx: Option<RitualFx>,
     /// Live Sacrificial on the server.
     ritual: Option<Ritual>,
+    /// Setting handles for the editable cooldowns (seconds), filled at registration.
+    set_chain_cd: Option<SettingKey>,
+    set_slash_cd: Option<SettingKey>,
+    set_wings_cd: Option<SettingKey>,
+    set_sac_cd: Option<SettingKey>,
 }
 
 const fn new_state() -> State {
@@ -324,6 +333,10 @@ const fn new_state() -> State {
         wings: None,
         ritual_fx: None,
         ritual: None,
+        set_chain_cd: None,
+        set_slash_cd: None,
+        set_wings_cd: None,
+        set_sac_cd: None,
     }
 }
 
@@ -331,6 +344,52 @@ static STATE: Mutex<State> = Mutex::new(new_state());
 
 fn lock() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Cooldown length in ticks read from a registered setting (seconds), or `fallback`.
+fn cd_ticks_from_secs(host: &dyn Host, key: Option<SettingKey>, fallback: i64) -> i64 {
+    match key.and_then(|k| host.setting_f64(k).ok()) {
+        Some(secs) => ((secs.max(0.0) * 20.0).round() as i64).max(0),
+        None => fallback,
+    }
+}
+
+/// Cooldown length in seconds read from a registered setting, or `fallback_secs`.
+fn cd_secs(host: &dyn Host, key: Option<SettingKey>, fallback_secs: f64) -> f64 {
+    key.and_then(|k| host.setting_f64(k).ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(fallback_secs)
+}
+
+/// Cooldown in ticks of the skill at `idx` (1 Slash, 2 Wings, 4 Sacrificial).
+fn skill_cd_ticks(host: &dyn Host, idx: usize) -> i64 {
+    let (key, fallback) = {
+        let state = lock();
+        match idx {
+            1 => (state.set_slash_cd, SLASH_CD_TICKS),
+            2 => (state.set_wings_cd, WINGS_CD_TICKS),
+            4 => (state.set_sac_cd, SAC_CD_TICKS),
+            _ => (None, 0),
+        }
+    };
+    cd_ticks_from_secs(host, key, fallback)
+}
+
+/// A cooldown in seconds as text for the wheel: "12s", "0.5s", "20m", "1.5m".
+fn fmt_secs(secs: f64) -> String {
+    let s = secs.max(0.0);
+    if s >= 60.0 {
+        let m = s / 60.0;
+        if (m - m.round()).abs() < 0.005 {
+            format!("{}m", m.round() as i64)
+        } else {
+            format!("{:.1}m", m)
+        }
+    } else if (s - s.round()).abs() < 0.005 {
+        format!("{}s", s.round() as i64)
+    } else {
+        format!("{:.1}s", s)
+    }
 }
 
 /// Receives the wheel's selected skill from the client on the raw channel.
@@ -1081,6 +1140,10 @@ fn server_skill_cast(
             return;
         }
     }
+    let cd = {
+        let h: &dyn Host = &*server;
+        skill_cd_ticks(h, idx)
+    };
     match sel {
         SKILL_SLASH => {
             let mut targets: Vec<EntityRef> = Vec::new();
@@ -1109,7 +1172,7 @@ fn server_skill_cast(
                     });
                 }
             }
-            lock().skill_cd[idx] = SLASH_CD_TICKS;
+            lock().skill_cd[idx] = cd;
             for t in targets {
                 let _ = t.hurt(server, "minecraft:player_attack", SLASH_DAMAGE, None, Some(me));
             }
@@ -1124,7 +1187,7 @@ fn server_skill_cast(
                 ab.flying = on;
                 ab.may_fly = on;
                 let _ = player.set_abilities(server, ab);
-                lock().skill_cd[idx] = WINGS_CD_TICKS;
+                lock().skill_cd[idx] = cd;
             }
         }
         SKILL_SACRIFICIAL => {
@@ -1133,7 +1196,7 @@ fn server_skill_cast(
                 gather_mobs(h, me, feet, RITUAL_RANGE)
             };
             let mut state = lock();
-            state.skill_cd[idx] = SAC_CD_TICKS;
+            state.skill_cd[idx] = cd;
             state.ritual = Some(Ritual {
                 owner: me,
                 center: feet,
@@ -1220,11 +1283,15 @@ fn client_skill_cast(
             return;
         }
     }
+    let cd = {
+        let h: &dyn Host = host;
+        skill_cd_ticks(h, idx)
+    };
     match sel {
         SKILL_SLASH => {
             let flat = normalize([look[0], 0.0, look[2]]);
             let mut state = lock();
-            state.client_skill_cd[idx] = now + SLASH_CD_TICKS;
+            state.client_skill_cd[idx] = now + cd;
             state.slashes.push(SlashFx {
                 start_time: now,
                 origin: feet,
@@ -1233,7 +1300,7 @@ fn client_skill_cast(
         }
         SKILL_WINGS => {
             let mut state = lock();
-            state.client_skill_cd[idx] = now + WINGS_CD_TICKS;
+            state.client_skill_cd[idx] = now + cd;
             if state.wings.is_some() {
                 state.wings = None;
             } else {
@@ -1246,7 +1313,7 @@ fn client_skill_cast(
                 gather_mobs(h, me, feet, RITUAL_RANGE)
             };
             let mut state = lock();
-            state.client_skill_cd[idx] = now + SAC_CD_TICKS;
+            state.client_skill_cd[idx] = now + cd;
             state.ritual_fx = Some(RitualFx {
                 start_time: now,
                 center: feet,
@@ -1293,6 +1360,7 @@ fn draw_wheel(
     mouse: [f32; 2],
     sel: u8,
     cd: [i64; SKILL_COUNT],
+    cd_text: &[String; SKILL_COUNT],
 ) {
     let (cx, cy, r) = wheel_geom(w, h);
     let hovered = wheel_hit(w, h, mouse);
@@ -1416,7 +1484,7 @@ fn draw_wheel(
         draw.text_scaled(line, [px + 8.0, ty], 0.75, 0xFFE8_E0F4, false);
         ty += 10.0;
     }
-    let cd_line = format!("COOLDOWN: {}", SKILL_CD_TEXT[show]);
+    let cd_line = format!("COOLDOWN: {}", cd_text[show]);
     draw.text_scaled(&cd_line, [px + 8.0, py + ph - 34.0], 0.8, 0xFFC9_A8FF, false);
     let rem = cd[show];
     if rem > 0 {
@@ -1440,11 +1508,47 @@ struct Mod;
 
 #[mod_api::sunrise_mod]
 impl Hooks for Mod {
-    /// Registers the raw skill channel the wheel sends on.
+    /// Registers the raw skill channel the wheel sends on and the editable cooldown settings.
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
-        let mut reg = r.payload_handlers();
-        let mut pr = reg.registrar("1");
-        pr.play_raw(PayloadId(CHANNEL.to_string()), Some(Arc::new(SkillChannel)));
+        {
+            let mut reg = r.payload_handlers();
+            let mut pr = reg.registrar("1");
+            pr.play_raw(PayloadId(CHANNEL.to_string()), Some(Arc::new(SkillChannel)));
+        }
+        let mut keys: [Option<SettingKey>; 4] = [None; 4];
+        if let Ok(k) = r.register_setting(
+            SettingSpec::range(SET_CHAIN_CD, "scythe.setting.chain_cooldown", 0.0, 120.0, 0.5, 12.0)
+                .tooltip("scythe.setting.chain_cooldown.tooltip"),
+        ) {
+            keys[0] = Some(k);
+            let _ = r.categorize_setting(SET_CHAIN_CD, CATEGORY_COOLDOWNS);
+        }
+        if let Ok(k) = r.register_setting(
+            SettingSpec::range(SET_SLASH_CD, "scythe.setting.slash_cooldown", 0.0, 60.0, 0.5, 1.0)
+                .tooltip("scythe.setting.slash_cooldown.tooltip"),
+        ) {
+            keys[1] = Some(k);
+            let _ = r.categorize_setting(SET_SLASH_CD, CATEGORY_COOLDOWNS);
+        }
+        if let Ok(k) = r.register_setting(
+            SettingSpec::range(SET_WINGS_CD, "scythe.setting.wings_cooldown", 0.0, 120.0, 0.5, 3.0)
+                .tooltip("scythe.setting.wings_cooldown.tooltip"),
+        ) {
+            keys[2] = Some(k);
+            let _ = r.categorize_setting(SET_WINGS_CD, CATEGORY_COOLDOWNS);
+        }
+        if let Ok(k) = r.register_setting(
+            SettingSpec::range(SET_SAC_CD, "scythe.setting.sacrificial_cooldown", 0.0, 3600.0, 5.0, 1200.0)
+                .tooltip("scythe.setting.sacrificial_cooldown.tooltip"),
+        ) {
+            keys[3] = Some(k);
+            let _ = r.categorize_setting(SET_SAC_CD, CATEGORY_COOLDOWNS);
+        }
+        let mut state = lock();
+        state.set_chain_cd = keys[0];
+        state.set_slash_cd = keys[1];
+        state.set_wings_cd = keys[2];
+        state.set_sac_cd = keys[3];
     }
 
     /// Melee crits on living targets. Left unchanged for now.
@@ -1861,7 +1965,12 @@ impl Hooks for Mod {
         state.pulls = pulls;
         // Cooldown starts once the last seal of the sequence has closed.
         if had_pulls && state.pulls.is_empty() && state.cooldown_ticks <= 0 {
-            state.cooldown_ticks = COOLDOWN_TICKS;
+            let key = state.set_chain_cd;
+            let cd = {
+                let h: &dyn Host = &*server;
+                cd_ticks_from_secs(h, key, COOLDOWN_TICKS)
+            };
+            state.cooldown_ticks = cd;
         }
     }
 
@@ -1879,9 +1988,23 @@ impl Hooks for Mod {
         let now = state.client_now;
         let cd_chain = (state.client_cooldown_until - now).max(0);
         let cdr = state.client_skill_cd;
+        let (k_chain, k_slash, k_wings, k_sac) = (
+            state.set_chain_cd,
+            state.set_slash_cd,
+            state.set_wings_cd,
+            state.set_sac_cd,
+        );
         drop(state);
         let cd = [cd_chain, (cdr[1] - now).max(0), (cdr[2] - now).max(0), 0, (cdr[4] - now).max(0)];
-        draw_wheel(event.draw, w, h, mouse, sel, cd);
+        let host_ref: &dyn Host = host;
+        let cd_text = [
+            fmt_secs(cd_secs(host_ref, k_chain, 12.0)),
+            fmt_secs(cd_secs(host_ref, k_slash, 1.0)),
+            fmt_secs(cd_secs(host_ref, k_wings, 3.0)),
+            "-".to_string(),
+            fmt_secs(cd_secs(host_ref, k_sac, 1200.0)),
+        ];
+        draw_wheel(event.draw, w, h, mouse, sel, cd, &cd_text);
     }
 
     /// Clicking a slice of the wheel equips it, tells the server and closes the screen.
@@ -2031,7 +2154,9 @@ impl Hooks for Mod {
             });
             // Cooldown starts once every seal of the sequence has finished closing.
             if had_fx && state.fx.is_empty() {
-                state.client_cooldown_until = game_time + COOLDOWN_TICKS;
+                let key = state.set_chain_cd;
+                let cd = cd_ticks_from_secs(h, key, COOLDOWN_TICKS);
+                state.client_cooldown_until = game_time + cd;
             }
             if let Some(lk) = state.client_lock {
                 if game_time > lk.until {
