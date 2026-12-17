@@ -41,8 +41,8 @@ use std::sync::{Arc, Mutex};
 use mod_api::{
     ClientHost, ComputeFogColorEvent, CriticalHitEvent, DrawContext, EntityRef, Flow, GuiVertex,
     Host, HostSide, Hooks, IPayloadContext, IPayloadHandler, LevelTickPostEvent, PayloadBytes,
-    PayloadHandleError, PayloadId, PlayerAbilities, Registrar, RegistrationContext,
-    RenderFogEvent, RightClickItemEvent, ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent,
+    PayloadHandleError, PayloadId, PlayerRef, Registrar, RegistrationContext, RenderFogEvent,
+    RightClickItemEvent, ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent, ServerHost,
     SoundSource, SubmitCustomGeometryEvent, WorldDepth, WorldLine, WorldQuad,
 };
 
@@ -110,7 +110,6 @@ const CHANNEL: &str = "scythe:skill";
 const SKILL_CHAIN: u8 = 0;
 const SKILL_SLASH: u8 = 1;
 const SKILL_WINGS: u8 = 2;
-const SKILL_EMPTY: u8 = 3;
 const SKILL_SACRIFICIAL: u8 = 4;
 const SKILL_COUNT: usize = 5;
 const SKILL_LABELS: [&str; SKILL_COUNT] = ["CHAIN", "DEATH SLASH", "WINGS", "???", "SACRIFICIAL"];
@@ -1066,8 +1065,8 @@ fn gather_mobs(host: &dyn Host, me: EntityRef, center: [f64; 3], range: f64) -> 
 
 fn server_skill_cast(
     server: &mut dyn ServerHost,
+    player: PlayerRef,
     me: EntityRef,
-    _eye: [f64; 3],
     look: [f64; 3],
     feet: [f64; 3],
     sel: u8,
@@ -1118,13 +1117,13 @@ fn server_skill_cast(
         SKILL_WINGS => {
             let ab = {
                 let h: &dyn Host = &*server;
-                me.abilities(h)
+                player.abilities(h)
             };
             if let Some(mut ab) = ab {
                 let on = !(ab.flying && ab.may_fly);
                 ab.flying = on;
                 ab.may_fly = on;
-                let _ = me.set_abilities(server, ab);
+                let _ = player.set_abilities(server, ab);
                 lock().skill_cd[idx] = WINGS_CD_TICKS;
             }
         }
@@ -1147,16 +1146,18 @@ fn server_skill_cast(
 }
 
 fn server_skill_tick(server: &mut dyn ServerHost) {
-    let mut state = lock();
-    for i in 1..SKILL_COUNT {
-        if state.skill_cd[i] > 0 {
-            state.skill_cd[i] -= 1;
+    {
+        let mut state = lock();
+        for i in 1..SKILL_COUNT {
+            if state.skill_cd[i] > 0 {
+                state.skill_cd[i] -= 1;
+            }
         }
     }
-    let Some(mut r) = state.ritual.take() else {
+    let r_opt = { lock().ritual.take() };
+    let Some(mut r) = r_opt else {
         return;
     };
-    drop(state);
     r.elapsed += 1;
     let mut finished = false;
     if r.elapsed >= RITUAL_LIFT_START && r.elapsed < RITUAL_KILL_TICK {
@@ -1195,8 +1196,6 @@ fn server_skill_tick(server: &mut dyn ServerHost) {
         finished = true;
     }
     if !finished {
-        let _ = r.owner;
-        let _ = r.center;
         lock().ritual = Some(r);
     }
 }
@@ -1206,7 +1205,6 @@ fn server_skill_tick(server: &mut dyn ServerHost) {
 fn client_skill_cast(
     host: &mut dyn ClientHost,
     me: EntityRef,
-    _eye: [f64; 3],
     look: [f64; 3],
     feet: [f64; 3],
     sel: u8,
@@ -1487,7 +1485,7 @@ impl Hooks for Mod {
                     .map(|(_, s)| *s)
                     .unwrap_or(SKILL_CHAIN);
                 if sel != SKILL_CHAIN {
-                    server_skill_cast(server, me, eye, look, feet, sel);
+                    server_skill_cast(server, player, me, look, feet, sel);
                     return Flow::Continue;
                 }
 
@@ -1641,10 +1639,12 @@ impl Hooks for Mod {
                     client.mod_screen_open("scythe");
                     return Flow::Continue;
                 }
-                let now0 = lock().client_now;
-                let sel = lock().selected;
+                let (now0, sel) = {
+                    let state = lock();
+                    (state.client_now, state.selected)
+                };
                 if sel != SKILL_CHAIN {
-                    client_skill_cast(client, me, eye, look, feet, sel, now0);
+                    client_skill_cast(client, me, look, feet, sel, now0);
                     return Flow::Continue;
                 }
                 let mut state = lock();
@@ -1732,8 +1732,8 @@ impl Hooks for Mod {
         }
     }
 
-    /// Each server level tick: tick the cooldowns, tick the skill ritual, tick
-    /// the hold lock, and move every held mob (pinned to its lock anchor while
+    /// Each server level tick: tick the skill cooldowns and ritual, tick the
+    /// hold lock, and move every held mob (pinned to its lock anchor while
     /// locked, otherwise pulled toward the seal that caught it).
     fn level_tick_post(&self, host: HostSide<'_>, event: &mut LevelTickPostEvent) {
         let _ = event;
@@ -1923,7 +1923,7 @@ impl Hooks for Mod {
         if age > RITUAL_FX_TICKS {
             return;
         }
-        let flash = ((state.client_now % 47) < 4) as u8 as f32;
+        let flash = if (state.client_now % 47) < 4 { 1.0f32 } else { 0.0 };
         let t = ((age as f32) / RITUAL_GROW_TICKS as f32).clamp(0.0, 1.0).max(0.2);
         event.rgb[0] = (0.05 + 0.45 * flash) * t;
         event.rgb[1] = (0.01 + 0.20 * flash) * t;
@@ -2145,7 +2145,10 @@ impl Hooks for Mod {
                     Some(r) => look_vector(&r),
                     None => [0.0, 0.0, 1.0],
                 };
-                let flying = owner.abilities(h).map_or(false, |a| a.flying);
+                let flying = host
+                    .local_player()
+                    .and_then(|p| p.abilities(h))
+                    .map_or(false, |a| a.flying);
                 if let Some(pos) = owner.position(h) {
                     push_wings(&mut lines, &mut quads, pos, look, age, flying, now as f64);
                 }
