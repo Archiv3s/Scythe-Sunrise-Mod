@@ -46,7 +46,13 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Check the mod
-        run: cargo sunrise-mod check
+        run: |
+          if ! cargo sunrise-mod check; then
+            echo '===== full build.log ====='
+            cat "$HOME"/.cache/sunrise-mod/work/*/build.log || true
+            echo '===== end build.log ====='
+            exit 1
+          fi
 
       - name: Build the .smod
         run: cargo sunrise-mod build
