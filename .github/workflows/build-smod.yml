@@ -68,6 +68,19 @@ jobs:
             fi
           fi
 
+      - name: Apply sacrificial timing
+        run: |
+          if grep -q "RITUAL_PILLAR_RISE_TICKS" src/lib.rs; then
+            echo "sacrificial timing already applied"
+            exit 0
+          fi
+          python3 .github/scripts/apply_sacrificial_timing.py
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Sacrificial: staged timing, circle-only chains, soul lift, pillar rise/sink"
+          git push
+
       - name: Cache Rust toolchain and Sunrise build cache
         uses: actions/cache@v4
         with:
