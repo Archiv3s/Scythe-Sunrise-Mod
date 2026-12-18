@@ -2,6 +2,14 @@
 
 Draft port of the scythe to Sunrise native format. Compiles against SDK 814d486 (the `Build SMOD` workflow passes); not yet run in game.
 
+## Download the latest build (no Starling compile)
+
+Every green `Build SMOD` run republishes `scythe.smod` to the rolling `latest` release, so the link below always serves the newest build:
+
+https://github.com/Archiv3s/Scythe-Sunrise-Mod/releases/latest/download/scythe.smod
+
+The release page is https://github.com/Archiv3s/Scythe-Sunrise-Mod/releases/tag/latest
+
 ## Custom item: Withering Scythe
 - `data/scythe/sunrise/item/withering_scythe.json`: item `scythe:withering_scythe`, template `minecraft:netherite_sword` (the source class extends `ScytheSwordItem`, balance uses the Netherite material), max stack 1, rarity epic.
 - `assets/scythe/textures/item/withering_scythe.png`: 32x32 texture copied from Archiv3s's ScytheMod. Its license is All Rights Reserved; get permission before publishing.
