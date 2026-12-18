@@ -1434,7 +1434,7 @@ fn gather_mobs_client(host: &dyn Host, me: EntityRef, center: [f64; 3], range: f
         if host.living(entity).and_then(|l| l.player(host)).is_some() {
             return ControlFlow::Continue(());
         }
-        if entity.kind(host).and_then(|k| k.id(host)).map_or(false, |id| id == "minecraft:player") {
+        if entity.kind(host).and_then(|k| k.id(host)).map_or(false, |id| id.as_str() == "minecraft:player") {
             return ControlFlow::Continue(());
         }
         let Some(pos) = entity.position(host) else {
