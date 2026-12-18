@@ -55,6 +55,19 @@ jobs:
           git commit -m "Golden feathered wings pinned to the back, fold in on recast"
           git push
 
+      - name: Apply skill v2 fix
+        run: |
+          if grep -q "WING_LAYER_V2" src/lib.rs; then
+            python3 .github/scripts/apply_skill_v2_fix.py
+            if ! git diff --quiet; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add -A
+              git commit -m "Fix skill v2 compile: player filter compares registry name with as_str"
+              git push
+            fi
+          fi
+
       - name: Cache Rust toolchain and Sunrise build cache
         uses: actions/cache@v4
         with:
