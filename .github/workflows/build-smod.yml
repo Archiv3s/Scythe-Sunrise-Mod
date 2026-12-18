@@ -55,6 +55,17 @@ jobs:
           git commit -m "Golden feathered wings pinned to the back, fold in on recast"
           git push
 
+      - name: Cache Rust toolchain and Sunrise build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.rustup
+            ~/.cargo
+            ~/.cache/sunrise-mod
+          key: sunrise-${{ runner.os }}-814d486-${{ hashFiles('Cargo.toml', 'sunrise-mod.toml') }}
+          restore-keys: |
+            sunrise-${{ runner.os }}-814d486-
+
       - name: Install Rust 1.95
         run: |
           rustup toolchain install 1.95 --profile minimal
