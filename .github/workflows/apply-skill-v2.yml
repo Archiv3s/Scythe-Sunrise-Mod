@@ -1,0 +1,27 @@
+name: Apply skill v2 patch
+
+on:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: write
+
+jobs:
+  patch:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Apply wings and sacrificial rework
+        run: |
+          if grep -q "WING_LAYER_V2" src/lib.rs; then
+            echo "skill v2 already applied"
+            exit 0
+          fi
+          python3 .github/scripts/apply_skill_v2.py
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Solid layered golden wings on the back; Sacrificial chains, haze, pillars"
+          git push
