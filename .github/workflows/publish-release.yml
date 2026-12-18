@@ -1,0 +1,36 @@
+name: Publish latest build
+
+on:
+  workflow_run:
+    workflows: ["Build SMOD"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download the built .smod
+        uses: actions/download-artifact@v4
+        with:
+          name: scythe-smod
+          path: dist
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Publish to the 'latest' release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          ls -la dist
+          if ! gh release view latest -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create latest dist/*.smod -R "$GITHUB_REPOSITORY" --title "Scythe - latest build" --notes "Auto-built scythe.smod from the newest commit on main. Download scythe.smod and drop it into Starling."
+          else
+            gh release upload latest dist/*.smod -R "$GITHUB_REPOSITORY" --clobber
+          fi
